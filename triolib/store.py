@@ -104,6 +104,11 @@ class Store:
             raise
         self.conn.execute("COMMIT")
 
+    def rollback_open_transaction(self) -> None:
+        """Roll back a transaction an interruption left open; do nothing otherwise."""
+        if self.conn.in_transaction:
+            self.conn.execute("ROLLBACK")
+
     # -- shared helpers
 
     def _insert(self, table, specs, fields, extra):

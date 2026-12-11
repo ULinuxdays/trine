@@ -42,8 +42,24 @@ def _run_status(jobs: Jobs, run_id: str) -> dict:
 # -- run
 
 
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+def _ignore_stop_signals() -> None:
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+
+
 def _interrupt(signum, frame):
+    _ignore_stop_signals()   # first, so a second signal cannot cut the clean-up short
     raise KeyboardInterrupt
+
+
+def _silence_stdout() -> None:
+    """The reader went away: send what is still buffered to /dev/null so exit stays quiet."""
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, sys.stdout.fileno())
+    os.close(devnull)
 
 
 def cmd_run(jobs: Jobs, args) -> int:
@@ -58,8 +74,10 @@ def cmd_run(jobs: Jobs, args) -> int:
 
     run = jobs.start_run(args.mode, args.spend, cwd=cwd, task=task, manager=args.manager,
                          workers=workers, cap=cap)
-    saved = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
+    saved = {}
     try:
+        for sig in STOP_SIGNALS:
+            saved[sig] = signal.signal(sig, _interrupt)
         say(f"run {run['id']} · {run['mode']} · {run['spend']} · "
             f"ceiling {_ceiling(run['ceiling'])}")
         result = run_mode(jobs, run, task, out=say)
@@ -76,24 +94,43 @@ def cmd_run(jobs: Jobs, args) -> int:
         say(f"stopped: {result['reason']} · {usage}")
         return EXIT_STOPPED
     except KeyboardInterrupt:
-        for sig in saved:   # a second Ctrl-C must not cut the clean-up short
-            signal.signal(sig, signal.SIG_IGN)
+        _ignore_stop_signals()
         _stop_interrupted(jobs, run["id"])
         return EXIT_INTERRUPTED
-    except BaseException:
-        jobs.stop_run(run["id"])   # never leave jobs spending behind an unexpected error
+    except BrokenPipeError:   # e.g. `trio run … | head -1`: stop the run, say nothing more
+        _ignore_stop_signals()
+        _silence_stdout()
+        _stop_and_wait(jobs, run["id"])
+        return EXIT_STOPPED
+    except BaseException:   # never leave jobs spending behind an unexpected error
+        _ignore_stop_signals()
+        jobs.store.rollback_open_transaction()
+        jobs.stop_run(run["id"])
         raise
     finally:
         for sig, handler in saved.items():
             signal.signal(sig, handler)
 
 
-def _stop_interrupted(jobs: Jobs, run_id: str) -> None:
+def _stop_and_wait(jobs: Jobs, run_id: str) -> None:
+    """Stop a run wherever it was cut off, then give its jobs a moment to end."""
+    jobs.store.rollback_open_transaction()   # the cut may have landed mid-transaction
     active = [j["id"] for j in jobs.store.list_jobs(run_id) if j["status"] in ACTIVE]
     jobs.stop_run(run_id)
     if active:
         jobs.wait(active, timeout=INTERRUPT_WAIT_SECONDS)
-    say(f"stopped: interrupted · {usage_line(_run_status(jobs, run_id))}")
+
+
+def _stop_interrupted(jobs: Jobs, run_id: str) -> None:
+    _stop_and_wait(jobs, run_id)
+    _say_quietly(f"stopped: interrupted · {usage_line(_run_status(jobs, run_id))}")
+
+
+def _say_quietly(line: str) -> None:
+    try:
+        say(line)
+    except BrokenPipeError:
+        _silence_stdout()
 
 
 # -- inspect and control
@@ -222,14 +259,20 @@ def main(argv: "list[str] | None" = None) -> int:
         return e.code if isinstance(e.code, int) else EXIT_ERROR
     try:
         if hasattr(args, "plain"):
-            return args.plain(args)
-        jobs = _jobs()
-        try:
-            return args.handler(jobs, args)
-        finally:
-            jobs.store.close()
+            code = args.plain(args)
+        else:
+            jobs = _jobs()
+            try:
+                code = args.handler(jobs, args)
+            finally:
+                jobs.store.close()
+        sys.stdout.flush()   # so a closed pipe shows up here, not as noise at exit
+        return code
     except (TrioError, ConfigError) as e:
         print(f"trio: {e}", file=sys.stderr)
         return EXIT_ERROR
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
+    except BrokenPipeError:   # e.g. `trio status | head -1`
+        _silence_stdout()
+        return EXIT_DONE

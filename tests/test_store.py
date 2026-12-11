@@ -33,6 +33,17 @@ class StoreTests(TrioTestCase):
         base.update(kw)
         return self.store.create_run(**base)
 
+    def test_rollback_open_transaction(self):
+        self.store.rollback_open_transaction()   # nothing open: does nothing
+        self.store.conn.execute("BEGIN IMMEDIATE")
+        self.run1()
+        self.store.rollback_open_transaction()
+        self.assertFalse(self.store.conn.in_transaction)
+        self.assertIsNone(self.store.get_run("r1"))
+        with self.store.transaction():   # the connection is usable again
+            self.run1()
+        self.assertEqual(self.store.list_runs()[0]["id"], "r1")
+
     def test_runs(self):
         r = self.run1()
         self.assertEqual(r["id"], "r1")

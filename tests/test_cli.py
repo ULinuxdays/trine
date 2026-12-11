@@ -14,8 +14,11 @@ from unittest import mock
 
 from fake_env import isolate_fake_env
 from helpers import TrioTestCase
-from triolib import __version__
+from lookalike import LookAlikes
+from triolib import __version__, cli
 from triolib.cli import main
+from triolib.config import load_config
+from triolib.jobs import Jobs
 from triolib.runner import pid_alive
 from triolib.store import Store
 
@@ -191,7 +194,7 @@ class RunTests(CliTestCase):
 
 
 class InterruptTests(CliTestCase):
-    def interrupt(self, sig):
+    def interrupt(self, *signals):
         proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
                                 cwd=self.work, env=self.env(FAKE_DELAY="20"),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -209,7 +212,8 @@ class InterruptTests(CliTestCase):
                                  TIMEOUT))
         # Progress reaches a pipe while the run is still going.
         self.assertTrue(wait_for(lambda: "j1 claude worker@low started\n" in lines, TIMEOUT))
-        proc.send_signal(sig)
+        for sig in signals:
+            proc.send_signal(sig)
         self.assertEqual(proc.wait(timeout=TIMEOUT), 130)
         reader.join(TIMEOUT)
         self.assertEqual(proc.stderr.read(), "")
@@ -225,6 +229,81 @@ class InterruptTests(CliTestCase):
 
     def test_sigterm_stops_the_run(self):
         self.interrupt(signal.SIGTERM)
+
+    def test_second_signal_cannot_cut_the_clean_up_short(self):
+        self.interrupt(signal.SIGINT, signal.SIGINT)
+
+    def test_handler_ignores_further_signals_before_raising(self):
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                cli._interrupt(signal.SIGINT, None)
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+
+    def test_clean_up_survives_a_transaction_left_open(self):
+        store = self.store()
+        jobs = Jobs(store=store, config=load_config(), spawn=LookAlikes(self))
+        jobs.start_run("pair", cwd=str(self.work))
+        jobs.start("r1", "claude", "do x")   # queued, its look-alike runner alive
+        store.conn.execute("BEGIN IMMEDIATE")   # as if the signal landed mid-transaction
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli._stop_interrupted(jobs, "r1")
+        self.assertTrue(out.getvalue().startswith("stopped: interrupted · "), out.getvalue())
+        self.assertEqual(store.get_run("r1")["status"], "stopped")
+        self.assertEqual(store.get_job("j1")["status"], "cancelled")
+        self.assertFalse(store.conn.in_transaction)
+
+    def test_handlers_are_restored_after_an_in_process_run(self):
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["run", "--mode", "pair", "write hello"]), 0)
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
+
+
+class ClosedPipeTests(CliTestCase):
+    def test_run_into_a_closed_pipe_stops_quietly(self):
+        proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
+                                cwd=self.work, env=self.env(FAKE_DELAY="5"),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        self.addCleanup(_kill, proc)
+        self.assertTrue(proc.stdout.readline().startswith("run r1 · "))
+        store = self.store()
+        self.assertTrue(wait_for(lambda: (store.get_job("j1") or {}).get("status") == "running",
+                                 TIMEOUT))
+        proc.stdout.close()   # like `| head -1`: the next progress line hits a closed pipe
+        self.assertEqual(proc.wait(timeout=TIMEOUT), 1)
+        self.assertEqual(proc.stderr.read(), "")
+        proc.stderr.close()
+        self.assertEqual(store.get_run("r1")["status"], "stopped")
+        # The first write that fails is "j1 done": the run stops before the checker starts.
+        self.assertEqual([j["status"] for j in store.list_jobs("r1")], ["done"])
+        self.assertEqual([c["tool"] for c in self.calls()], ["claude"])
+        self.assertTrue(wait_for(lambda: not self.leftovers(), 15), self.leftovers())
+
+    def closed_pipe(self, *args):
+        read_end, write_end = os.pipe()
+        os.close(read_end)   # every write gets EPIPE
+        try:
+            return subprocess.run([str(TRIO), *args], cwd=self.work, env=self.env(),
+                                  stdout=write_end, stderr=subprocess.PIPE, text=True,
+                                  timeout=TIMEOUT)
+        finally:
+            os.close(write_end)
+
+    def test_status_and_log_into_a_closed_pipe_exit_quietly(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t", mode="pair", spend="low")
+        store.create_job(run_id="r1", tool="codex", role="worker", tier="low",
+                         status="done", result="answer")
+        for args in (("status",), ("status", "r1"), ("log", "j1")):
+            out = self.closed_pipe(*args)
+            self.assertEqual((out.returncode, out.stderr), (0, ""), args)
 
 
 class InspectTests(CliTestCase):
