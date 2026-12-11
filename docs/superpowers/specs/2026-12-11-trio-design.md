@@ -45,9 +45,9 @@ split across the three, and every run ends with a line saying what it used.
 - Token caps are uneven: Claude has `--max-budget-usd`; Codex's `token_budget`
   is "under development"; Antigravity has only `--print-timeout`. A cap that
   covers all three has to be enforced by `trio` itself.
-- Still unverified: whether a headless worker may call MCP tools without a
-  prompt. It can only be tested once the MCP server exists; the design works
-  either way.
+- Checked once the MCP server existed (see "Real-tool findings" below): a
+  headless worker cannot use MCP tools, so workers are offered none and the
+  board runs on briefs and end-of-answer notes.
 
 ### Probe results (2026-12-11, fixtures in `tests/fixtures/`)
 
@@ -79,6 +79,47 @@ Consequences for the build:
 - A bare "say ok" costs roughly 29k tokens on Claude (17k fresh), 15k on Codex
   (3k fresh) and 10k on Antigravity (all fresh): each worker pays its tool's
   start-up prompt. The 300k `low` ceiling therefore holds roughly a dozen jobs.
+
+### Real-tool findings (2026-12-11, trio installed, low spend)
+
+- **All four modes ran to `done`**, each under the 300k low ceiling: `pair`
+  29k tokens in 18 s, `lead` 76k in 39 s, `relay` 40k in 84 s, `council` 43k
+  in 52 s. One trivial job costs about 3k (Codex), 3k to 15k (Antigravity) or
+  13k to 16k (Claude) before it does anything.
+- **Resume works on all three through trio**, including Codex's
+  `-c sandbox_mode` on `exec resume` and Antigravity's `--conversation`. A
+  Codex follow-up was metered at 183 tokens, so subtracting the session's
+  earlier total is right.
+- **A headless worker cannot use MCP tools.** Claude in plan mode declines.
+  Codex answers "MCP tool call requires approval, but approval policy is
+  never". On Antigravity the attempt ends the job. Only the skip-all flags
+  would change this, so at worker depth the server lists no tools and refuses
+  every call.
+- **Antigravity ends its turn on a refusal.** In `--mode plan` it refuses shell
+  commands, MCP calls and file reads outside the working folder, with or
+  without `--sandbox`; the turn then ends with an empty answer and exit code
+  0, and stderr recommends the skip-all flag. In `--mode auto` commands run.
+  trio tells a read-only Antigravity worker so in its brief, and when a turn
+  still ends refused it starts the tool once more on the same conversation
+  and asks for the answer. That worked on the real tool, and the job's usage
+  was the sum of both turns.
+- **Only Codex's read-only mode can still run commands** (its sandbox), so it
+  is the default checker.
+- **Depth:** Claude and Antigravity pass `TRIO_DEPTH`, `TRIO_RUN` and
+  `TRIO_JOB` on to their MCP servers. Codex passes only what `mcp add --env`
+  set, so for Codex the process ancestry (a runner above the server) is what
+  marks a worker. All three were seen with a runner ancestor.
+- **Tiers:** all three tools accept `low`, `medium`, `high`, `xhigh` and `max`.
+- **Ceiling:** `--cap 1` stopped a real Claude job over its cap at 13k tokens
+  with the `trio cap` hint, and `trio cap` reopened the run.
+- **Notes:** Codex heads its notes as a markdown heading and the others often
+  write "None."; both are handled, and a job with no real notes posts nothing.
+- **Setup:** `trio setup --remove` left no MCP entry, skill folder or link in
+  any tool, and `trio setup` put them back.
+- **Not driven:** interactive sessions inside Codex and Antigravity, which need
+  a person to approve trio's tools. A headless Claude session acting as the
+  manager did ask the other two a question through trio and report the usage
+  line.
 
 ## Approaches considered
 
@@ -192,17 +233,20 @@ token ceilings are starting guesses to tune after build step 2.
 
 Default casting: the tool you are in is manager or first; the other two fill
 the rest. From the terminal the manager is Claude unless `--manager` or the
-config says otherwise. Casting is advice to the manager, not a restriction on
-`delegate`.
+config says otherwise. When the workers are not named, Codex takes the
+checker's seat in `relay` and `pair` if it is on the team, because its
+read-only sandbox can still run tests. Casting is advice to the manager, not a
+restriction on `delegate`.
 
 ### Talking to each other
 
 - **Manager ↔ worker:** direct. `delegate` starts a job, `wait` collects it,
   `reply` continues that worker's own session with a follow-up.
 - **Worker ↔ worker:** a shared board per run. Each worker's brief includes the
-  board so far, and its final notes are posted for it automatically, so this
-  works even where a headless tool won't call MCP tools. Where it will, workers
-  can also post and read mid-job.
+  board so far, and the notes section at the end of its answer is posted for
+  it automatically. Workers get no trio tools, because no headless tool will
+  call them. A council member's first answer is briefed without the board, so
+  the three first answers are independent.
 - **Own subagents:** each worker's brief states its allowance from the spend
   table; it uses its tool's native subagents within that.
 
@@ -225,12 +269,14 @@ config says otherwise. Casting is advice to the manager, not a restriction on
   --permission-mode auto`, `codex --sandbox workspace-write`, `agy --mode
   auto`). Checking roles are read-only (`plan` / `read-only`). `trio` never
   passes a skip-all-permissions flag and v1 has no switch for it.
-- **Depth:** workers get `TRIO_DEPTH=1`; at that depth `team_start` and
-  `delegate` refuse, while the board and `status` still work.
+- **Depth:** workers get `TRIO_DEPTH=1`, and a server with a runner among its
+  ancestors counts as a worker whatever its environment says. At that depth
+  the MCP server lists no tools and refuses every call, and the `trio` command
+  refuses to start or change runs.
 - **Waiting:** `delegate` returns at once with a job id and `wait` blocks for a
   bounded time, so no tool's MCP timeout is hit.
 
-### Two limits to know up front
+### Limits to know up front
 
 - From inside a tool, `trio` cannot change the effort of the session you are
   typing in, and cannot meter it. In-session, the manager's effort is whatever
@@ -238,6 +284,11 @@ config says otherwise. Casting is advice to the manager, not a restriction on
   manager itself, so there both are controlled and counted.
 - Workers share the working folder. The manager is told to give them
   non-overlapping files; there is no automatic isolation in v1.
+- Codex reports its usage only when a turn ends, so its cap can stop it
+  between turns, not in the middle of one.
+- A read-only Antigravity job (a checker, a council answer) cannot run
+  commands. A person can allow specific ones in Antigravity's own settings
+  (`permissions.allow`); trio does not.
 
 ### How it gets made
 
@@ -305,3 +356,6 @@ config says otherwise. Casting is advice to the manager, not a restriction on
   `trio cap <run> 100000` lets it continue.
 - Depth: a worker asked to start a team is refused.
 - `trio setup --remove` leaves no MCP entry or skill behind in any tool.
+
+All of these were run on 2026-12-11 except the interactive sessions inside
+Codex and Antigravity; the results are under "Real-tool findings" above.
