@@ -578,8 +578,9 @@ class DesignDocTests(SetupTestCase):
                 "- Ceiling: `--cap 1` stops the first job over its cap with a clear message. From "
                 "inside a tool, `trio cap <run> 100000` lets the manager go on; a `trio run` is "
                 "started again with a higher `--cap`.",
-                "- **Module path:** the runner is started with `-P`, so nothing in the working "
-                "folder can be imported by trio, and trio's own path is not passed to the tools.",
+                "- **Module path:** the runner is started with `-P`, and trio's own processes ignore "
+                "`PYTHONPATH`, so nothing in the working folder can be imported by trio. The "
+                "tools still get the person's own `PYTHONPATH`.",
                 "A `trio run` that stops at its ceiling cannot be continued",
                 "stays `active` in `trio status` after the agent is done"):
             self.assertIn(line, flat)

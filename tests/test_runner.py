@@ -666,6 +666,28 @@ class ProcessTests(RunnerTestCase):
         keep = str(self.tmp / "keep")
         self.assertEqual(self.from_a_folder_with_decoys(keep), keep)
 
+    def test_runner_ignores_an_empty_pythonpath_entry(self):
+        value = os.pathsep + str(self.tmp / "keep")
+        self.assertEqual(self.from_a_folder_with_decoys(value), value)
+
+    def test_runner_ignores_a_dot_pythonpath_entry(self):
+        self.assertEqual(self.from_a_folder_with_decoys("."), ".")
+
+    def test_runners_own_pythonpath_is_only_trios_folder(self):
+        seen = []
+        real = subprocess.Popen
+
+        def popen(cmd, *args, **kw):
+            seen.append(kw["env"])
+            return real(cmd, *args, **kw)
+        os.environ["PYTHONPATH"] = os.pathsep + "/somewhere"
+        self.addCleanup(restore_env, "PYTHONPATH", None)
+        j = self.job()
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=popen):
+            spawn_runner(j)
+        self.assertEqual(seen[0]["PYTHONPATH"], str(REPO))
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
+
     def test_runner_is_started_with_safe_path(self):
         started = []
         real = subprocess.Popen

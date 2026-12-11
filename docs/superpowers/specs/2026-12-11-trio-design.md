@@ -275,8 +275,9 @@ restriction on `delegate`.
   refuses to start or change runs.
 - **Waiting:** `delegate` returns at once with a job id and `wait` blocks for a
   bounded time, so no tool's MCP timeout is hit.
-- **Module path:** the runner is started with `-P`, so nothing in the working
-  folder can be imported by trio, and trio's own path is not passed to the tools.
+- **Module path:** the runner is started with `-P`, and trio's own processes
+  ignore `PYTHONPATH`, so nothing in the working folder can be imported by trio.
+  The tools still get the person's own `PYTHONPATH`.
 
 ### Limits to know up front
 

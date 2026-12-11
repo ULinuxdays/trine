@@ -154,6 +154,34 @@ class RunTests(CliTestCase):
         self.assertTrue(out.splitlines()[-1].startswith("done · "), out)
         self.assertEqual([c["pythonpath"] for c in self.calls()], [keep, keep])
 
+    def test_run_ignores_an_empty_or_dot_pythonpath_entry(self):
+        plant_decoys(self.work)
+        keep = self.tmp / "keep"
+        keep.mkdir()
+        for value in (os.pathsep + str(keep), ".", str(keep) + os.pathsep):
+            self.fake_log.unlink(missing_ok=True)
+            out = self.trio("run", "--mode", "pair", "write hello", PYTHONPATH=value)
+            self.assertEqual((out.returncode, out.stderr), (0, ""), value + out.stdout)
+            self.assertTrue(out.stdout.splitlines()[-1].startswith("done · "), out.stdout)
+            self.assertEqual([c["pythonpath"] for c in self.calls()], [value, value])
+
+    def test_other_commands_ignore_an_empty_or_dot_pythonpath_entry(self):
+        plant_decoys(self.work)
+        for value in (os.pathsep + str(self.tmp), "."):
+            for args in (["status"], ["--version"]):
+                out = self.trio(*args, PYTHONPATH=value)
+                self.assertNotIn("Traceback", out.stderr)
+                self.assertNotIn("decoy", out.stderr)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_mcp_ignores_an_empty_pythonpath_entry(self):
+        plant_decoys(self.work)
+        msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        out = self.trio("mcp", stdin=msg + "\n", PYTHONPATH=os.pathsep)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stderr, "")
+        self.assertIn("result", json.loads(out.stdout.splitlines()[0]))
+
     def test_progress_lines_come_before_the_final_line(self):
         out = self.ok("run", "--mode", "pair", "write hello")
         lines = out.splitlines()

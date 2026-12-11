@@ -87,7 +87,7 @@ def spawn_runner(job_id: str) -> int:
     env = dict(os.environ)
     package_parent = str(Path(__file__).resolve().parent.parent)
     env[OWN_PYTHONPATH] = json.dumps(env.get("PYTHONPATH"))
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (package_parent, env.get("PYTHONPATH")) if p)
+    env["PYTHONPATH"] = package_parent   # trio's own processes ignore the person's value
     # -P: never import from the folder the runner is started in, which a worker may write to.
     proc = subprocess.Popen([sys.executable, "-P", "-m", "triolib.runner", str(job_id)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
