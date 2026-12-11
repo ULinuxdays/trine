@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 from .config import ConfigError, canonical_tool
-from .runner import pid_alive
+from .runner import claimed_depth, pid_alive
 from .store import Store
 
 RUNNER_MODULE = "triolib.runner"
@@ -99,10 +99,7 @@ def _run_of(job_id: str) -> "str | None":
 
 def worker_context(environ=os.environ) -> dict:
     ancestors = runner_ancestors()
-    try:
-        claimed = int(environ["TRIO_DEPTH"])
-    except (KeyError, ValueError):
-        claimed = 0
+    claimed = claimed_depth(environ)
     # The environment can only raise the depth: a worker's shell cannot reset it.
     depth = max(claimed, len(ancestors))
 

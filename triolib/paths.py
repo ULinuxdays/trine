@@ -2,9 +2,23 @@ import os
 from pathlib import Path
 
 
+class StateError(Exception):
+    """The state folder cannot be used; the message says which folder and why."""
+
+    def __init__(self, folder, reason):
+        super().__init__(f"cannot use the state folder {folder}: {reason}")
+
+
+def state_home() -> Path:
+    return Path(os.environ.get("TRIO_HOME") or Path.home() / ".local" / "state" / "trio")
+
+
 def state_dir() -> Path:
-    d = Path(os.environ.get("TRIO_HOME") or Path.home() / ".local" / "state" / "trio")
-    d.mkdir(parents=True, exist_ok=True)
+    d = state_home()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise StateError(d, e.strerror or e) from None
     return d
 
 
@@ -19,7 +33,10 @@ def db_path() -> Path:
 
 def _job_file(job_id, suffix: str) -> Path:
     logs = state_dir() / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
+    try:
+        logs.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise StateError(state_home(), e.strerror or e) from None
     return logs / f"{job_id}{suffix}"
 
 

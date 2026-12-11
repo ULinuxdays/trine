@@ -1,6 +1,6 @@
 """Step engine for `trio run`: steps through a flow when no agent is in charge."""
 from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens
-from .jobs import BudgetReserved, TrioError
+from .jobs import BudgetReserved, OverBudget, TrioError
 from .runner import answer_without_notes
 
 EMBED_BUDGET = 60000   # bytes of answers embedded in one prompt
@@ -62,7 +62,9 @@ def as_list(value) -> list:
 
 
 class _Stop(Exception):
-    pass
+    def __init__(self, reason: str, budget: bool = False):
+        super().__init__(reason)
+        self.budget = budget   # stopped for the run's budget: the ceiling or a job's cap
 
 
 class _Engine:
@@ -70,6 +72,7 @@ class _Engine:
         self.jobs, self.run, self.task, self.out = jobs, run, task, out
         self.run_id = run["id"]
         self.best = ""   # the best answer available so far
+        self.unresolved = False   # the flow ended with the checker or manager still objecting
 
     # -- shared steps
 
@@ -92,10 +95,11 @@ class _Engine:
         for j in done:
             if j["status"] == "stopped_over_cap" and not allow_cap:
                 raise _Stop(f"job {j['id']} on {j['tool']} stopped over its cap "
-                            f"({self.jobs.counted(j)} tokens); raise the ceiling with: "
-                            f"trio cap {self.run_id} <tokens>")
+                            f"({self.jobs.counted(j)} tokens)", budget=True)
             if j["status"] in ("failed", "timed_out", "cancelled"):
-                raise _Stop(f"job {j['id']} on {j['tool']} {j['status']}: {j.get('error')}")
+                detail = j.get("error")
+                said = f": {detail}" if detail and detail != j["status"] else ""
+                raise _Stop(f"job {j['id']} on {j['tool']} {j['status']}{said}")
         return done
 
     def group(self, starters, allow_cap=False) -> list:
@@ -181,6 +185,7 @@ class _Engine:
             verdict = self.verdict(check)
         if verdict["ok"]:
             return self.best
+        self.unresolved = True
         return f"{self.best}\n\nUnresolved: {'; '.join(verdict['issues'])}"
 
     # -- council
@@ -274,6 +279,7 @@ class _Engine:
         if review["done"]:
             return self.best
         self.out("the manager did not mark the work done; no review rounds left")
+        self.unresolved = True
         return (f"{self.best}\nUnresolved: the manager still wanted {len(review['followups'])} "
                 f"follow-ups and {len(review['new_tasks'])} new tasks when the review rounds ran out")
 
@@ -322,9 +328,17 @@ def run_mode(jobs, run: dict, task: str, out=print) -> dict:
     flow = {"pair": engine.pair, "relay": engine.relay,
             "council": engine.council, "lead": engine.lead}[run["flow"]]
     try:
-        return {"status": "done", "summary": flow(), "reason": None}
+        result = {"status": "done", "summary": flow(), "reason": None}
+        if engine.unresolved:
+            result["unresolved"] = True
+        return result
     except _Stop as e:
-        reason = str(e)
+        reason, budget = str(e), e.budget
+    except OverBudget as e:
+        reason, budget = e.reason, True
     except TrioError as e:
-        reason = str(e)
-    return {"status": "stopped", "summary": engine.best, "reason": reason}
+        reason, budget = str(e), False
+    result = {"status": "stopped", "summary": engine.best, "reason": reason}
+    if budget:
+        result["budget"] = True   # the ceiling or a job's cap stopped it
+    return result

@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import json
 import os
@@ -28,6 +29,12 @@ TIMEOUT = 60
 CHECK_REPLY = {"match": "Check this work", "structured": {"ok": True, "issues": []},
                "text": '{"ok": true, "issues": []}'}
 DOER_REPLY = {"match": "write hello", "text": "hello written to hello.txt"}
+BAD_CHECK = {"match": "Check this work", "structured": {"ok": False, "issues": ["typo"]}}
+BAD_RECHECK = {"match": "check it again", "structured": {"ok": False, "issues": ["typo"]}}
+RESERVED = ("run r1 has no budget left to hand out: the rest of its ceiling is reserved by jobs "
+            "still running; wait for one to finish")
+CANNOT_CONTINUE = ("; this run cannot be continued from the terminal: "
+                   "start it again with a higher --cap · ")
 WORKER_CHANGE_REFUSAL = ("this agent is a trio worker (depth 1); "
                          "workers cannot change runs or the installation")
 
@@ -159,11 +166,62 @@ class RunTests(CliTestCase):
         run_id = re.match(r"run (r\d+) · pair · low · ceiling 1$", out.stdout.splitlines()[0])[1]
         stopped = [ln for ln in out.stdout.splitlines() if ln.startswith("stopped: ")]
         self.assertEqual(len(stopped), 1, out.stdout)
-        self.assertIn(f"trio cap {run_id} ", stopped[0])
+        self.assertRegex(stopped[0], rf"^stopped: run {run_id} is at its ceiling \(\d+ of 1 "
+                                     r"tokens used\)" + re.escape(CANNOT_CONTINUE) + "used ")
+        self.assertNotIn("trio cap", out.stdout)
         self.assertEqual(out.stdout.splitlines()[-1], stopped[0])
 
         self.assertEqual(self.ok("cap", run_id, "500k"), f"run {run_id} · ceiling 500k\n")
         self.assertIn("ceiling 500k", self.ok("status", run_id).splitlines()[0])
+
+    def run_with(self, result):
+        """`trio run` in-process with the flow's result given; returns (exit status, lines)."""
+        out = io.StringIO()
+        with mock.patch.object(cli, "run_mode", return_value=result), \
+                contextlib.redirect_stdout(out):
+            code = main(["run", "--mode", "pair", "x"])
+        return code, out.getvalue().splitlines()
+
+    def test_budget_stops_say_the_run_cannot_go_on(self):
+        for reason in (RESERVED, "run r1 is at its ceiling (300000 of 300000 tokens used)"):
+            code, lines = self.run_with({"status": "stopped", "summary": "", "reason": reason,
+                                         "budget": True})
+            self.assertEqual(code, 1)
+            self.assertTrue(lines[-1].startswith(f"stopped: {reason}{CANNOT_CONTINUE}used 0 of "),
+                            lines)
+            self.assertNotIn("trio cap", "\n".join(lines))
+
+    def test_other_stops_say_only_the_reason(self):
+        code, lines = self.run_with({"status": "stopped", "summary": "",
+                                     "reason": "job j1 on claude failed: boom"})
+        self.assertEqual((code, lines[-1]),
+                         (1, "stopped: job j1 on claude failed: boom · used 0 of 300k"))
+
+    def test_unresolved_run_exits_three(self):
+        os.environ["FAKE_REPLIES"] = json.dumps([BAD_CHECK, BAD_RECHECK, DOER_REPLY])
+        out = self.trio("run", "--mode", "pair", "write hello")
+        self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertTrue(lines[-1].startswith("done, unresolved · used "), lines)
+        self.assertEqual(lines[-2], "Unresolved: typo")
+        self.assertEqual(self.store().get_run("r1")["status"], "done")
+
+    def test_missing_program_is_found_before_anything_is_paid_for(self):
+        self.config_file.write_text(self.config_file.read_text().replace(
+            str(cli_fakes("agy")), "/nonexistent/agy"))
+        self.assertEqual(self.fails("run", "--mode", "pair", "write hello"),
+                         "trio: antigravity is on this team but its program '/nonexistent/agy' "
+                         "was not found; install it or choose the team with --manager / --workers\n")
+        self.assertEqual((self.calls(), self.store().list_runs()), ([], []))
+        self.assertTrue(self.ok("run", "--mode", "pair", "--workers", "codex", "write hello")
+                        .splitlines()[-1].startswith("done · "))
+
+    def test_bad_token_counts(self):
+        for cap in ("inf", "nan", "1e999", "0.4"):
+            self.assertIn("bad token count", self.fails("run", "--cap", cap, "x"))
+        self.store().create_run(cwd=str(self.work), task="t", ceiling=5)
+        self.assertIn("bad token count", self.fails("cap", "r1", "inf"))
+        self.assertEqual(self.store().get_run("r1")["ceiling"], 5)
 
     def test_manager_workers_and_cwd(self):
         other = self.tmp / "elsewhere"
@@ -237,6 +295,30 @@ class InterruptTests(CliTestCase):
     def test_sigterm_stops_the_run(self):
         self.interrupt(signal.SIGTERM)
 
+    def test_sighup_stops_the_run(self):
+        self.interrupt(signal.SIGHUP)
+
+    def test_quiet_line_survives_a_dead_terminal(self):
+        with mock.patch.object(cli, "say", side_effect=OSError(errno.EIO, "Input/output error")), \
+                mock.patch.object(cli, "_silence_stdout") as silence:
+            cli._say_quietly("stopped: interrupted")
+        silence.assert_called_once_with()
+
+    def test_signal_while_the_run_is_created_still_stops_it(self):
+        real = Jobs.start_run
+
+        def start_run(jobs, *args, **kw):
+            run = real(jobs, *args, **kw)
+            os.kill(os.getpid(), signal.SIGINT)
+            return run
+        out = io.StringIO()
+        with mock.patch.object(Jobs, "start_run", autospec=True, side_effect=start_run), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(main(["run", "--mode", "pair", "write hello"]), 130)
+        self.assertEqual(self.store().get_run("r1")["status"], "stopped")
+        self.assertEqual(self.store().list_jobs("r1"), [])
+        self.assertTrue(out.getvalue().splitlines()[-1].startswith("stopped: interrupted · "))
+
     def test_second_signal_cannot_cut_the_clean_up_short(self):
         self.interrupt(signal.SIGINT, signal.SIGINT)
 
@@ -293,6 +375,18 @@ class ClosedPipeTests(CliTestCase):
         self.assertEqual([c["tool"] for c in self.calls()], ["claude"])
         self.assertTrue(wait_for(lambda: not self.leftovers(), 15), self.leftovers())
 
+    def test_closed_pipe_without_a_file_descriptor_still_stops_the_run(self):
+        class Closing(io.StringIO):   # an in-process caller's stdout: no fileno
+            def write(self, text):
+                if "started" in text:
+                    raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+                return super().write(text)
+        with contextlib.redirect_stdout(Closing()):
+            self.assertEqual(main(["run", "--mode", "pair", "write hello"]), 1)
+        store = self.store()
+        self.assertEqual(store.get_run("r1")["status"], "stopped")
+        self.assertEqual([j["status"] for j in store.list_jobs("r1")], ["cancelled"])
+
     def closed_pipe(self, *args):
         read_end, write_end = os.pipe()
         os.close(read_end)   # every write gets EPIPE
@@ -338,6 +432,34 @@ class InspectTests(CliTestCase):
         self.assertIn("run id such as r1", message)
         self.assertIn("job id such as j1", message)
         self.assertIn("500k", self.fails("cap", "r1", "lots"))
+
+    def test_ids_take_only_ascii_digits(self):
+        self.assertEqual(self.fails("status", "r²"), "trio: no such run r²\n")
+        self.assertEqual(self.fails("log", "j²"), "trio: no such job j²\n")
+        self.assertEqual(self.fails("stop", "j\u0661"), "trio: no such job j\u0661\n")
+
+    def test_unusable_state_folder(self):
+        state = self.tmp / "state-file"
+        state.write_text("not a folder")
+        damaged = self.tmp / "damaged"
+        damaged.mkdir()
+        (damaged / "trio.db").write_bytes(b"not a database" * 100)
+        for home in (state, damaged):
+            for args in (("status",), ("log", "j1"), ("run", "--mode", "pair", "write hello")):
+                out = self.trio(*args, TRIO_HOME=str(home))
+                self.assertEqual((out.returncode, out.stdout), (1, ""), args)
+                self.assertRegex(out.stderr, "^trio: cannot use the state folder "
+                                 + re.escape(str(home)) + ": [^\n]+\n$")
+        self.assertEqual(self.calls(), [])
+
+    def test_stop_a_running_job_says_it_is_cancelling(self):
+        store = self.store()
+        jobs = Jobs(store=store, config=load_config(), spawn=LookAlikes(self))
+        jobs.start_run("pair", cwd=str(self.work))
+        jobs.start("r1", "claude", "do x")
+        store.update_job("j1", status="running")
+        self.assertEqual(self.ok("stop", "j1"),
+                         "job j1: cancel requested; it stops within a few seconds\n")
 
     def test_log_of_a_failed_job_and_stop_job(self):
         store = self.store()
@@ -438,6 +560,10 @@ class InProcessTests(CliTestCase):
             self.assertEqual(main([]), 2)
             self.assertEqual(main(["frobnicate"]), 2)
         self.assertIn("usage:", err.getvalue())
+
+
+def cli_fakes(name):
+    return Path(__file__).resolve().parent / "fakes" / name
 
 
 def _pairs(argv):

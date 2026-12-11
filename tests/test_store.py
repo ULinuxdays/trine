@@ -1,6 +1,9 @@
 import unittest
 
+import os
+
 from helpers import TrioTestCase
+from triolib.paths import StateError
 from triolib.store import Store
 from triolib.usage import Usage
 
@@ -32,6 +35,13 @@ class StoreTests(TrioTestCase):
                     workers=["codex", "antigravity"])
         base.update(kw)
         return self.store.create_run(**base)
+
+    def test_ids_take_only_ascii_digits(self):
+        self.run1()
+        self.assertEqual(self.store.get_run("r1")["id"], "r1")
+        for bad in ("r²", "r\u0661", "r1²", "r", "r-1", "r 1"):
+            self.assertIsNone(self.store.get_run(bad), bad)
+        self.assertIsNone(self.store.get_job("j²"))
 
     def test_rollback_open_transaction(self):
         self.store.rollback_open_transaction()   # nothing open: does nothing
@@ -115,3 +125,29 @@ class StoreTests(TrioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StateFolderTests(TrioTestCase):
+    def assert_unusable(self):
+        with self.assertRaises(StateError) as cm:
+            Store()
+        message = str(cm.exception)
+        self.assertTrue(message.startswith(f"cannot use the state folder {self.home}: "), message)
+        self.assertEqual(len(message.splitlines()), 1)
+        self.assertGreater(len(message), len(f"cannot use the state folder {self.home}: "))
+
+    def test_state_folder_is_a_file(self):
+        self.home.write_text("not a folder")
+        self.assert_unusable()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_state_folder_is_not_writable(self):
+        self.home.mkdir()
+        self.home.chmod(0o500)
+        self.addCleanup(self.home.chmod, 0o700)
+        self.assert_unusable()
+
+    def test_damaged_database(self):
+        self.home.mkdir()
+        (self.home / "trio.db").write_bytes(b"this is not a database at all" * 100)
+        self.assert_unusable()

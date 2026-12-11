@@ -14,7 +14,9 @@ from . import __version__
 from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens
 from .context import worker_context
 from .jobs import Jobs, TrioError, usage_line
+from .paths import StateError
 from .runner import NOTES_MARKER
+from .store import ACTIVE
 from .team import role_sheet
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -256,7 +258,10 @@ def status(jobs, ctx, a):
 
 def cancel(jobs, ctx, a):
     job = jobs.cancel(a["job"])
-    return _compact({"job": job["id"], "status": job["status"]})
+    out = {"job": job["id"], "status": job["status"]}
+    if job["status"] in ACTIVE:
+        out["note"] = "cancel requested; the job ends within a few seconds"
+    return _compact(out)
 
 
 _HANDLERS = {f.__name__: f for f in (team_start, delegate, wait, reply, board_post,
@@ -279,7 +284,7 @@ def call_tool(name: str, args, jobs, ctx) -> dict:
         if name not in _HANDLERS:
             raise ArgError(f"unknown tool '{name}'; use {', '.join(_HANDLERS)}")
         text, is_error = _HANDLERS[name](jobs, ctx, check_args(name, args)), False
-    except (TrioError, ConfigError, ArgError) as e:
+    except (TrioError, ConfigError, ArgError, StateError) as e:
         text, is_error = str(e), True
     except Exception as e:   # an agent must never see a traceback; keep serving
         text, is_error = f"internal error: {type(e).__name__}: {e}", True
@@ -353,7 +358,7 @@ def serve(stdin=None, stdout=None) -> None:
     ctx = worker_context()
     try:
         jobs = Jobs(config=load_config(), depth=ctx["depth"])   # config first: no stray store
-    except (ConfigError, TrioError, OSError, sqlite3.Error) as e:
+    except (ConfigError, TrioError, StateError, OSError, sqlite3.Error) as e:
         print(f"trio mcp: {e}", file=sys.stderr)
         jobs = _Unavailable(e)
     try:

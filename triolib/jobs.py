@@ -1,5 +1,6 @@
 """The one gate through which jobs are started, replied to, waited on, cancelled or counted."""
 import os
+import shutil
 import signal
 import time
 
@@ -23,7 +24,21 @@ class TrioError(Exception):
     pass
 
 
-class BudgetReserved(TrioError):
+class OverBudget(TrioError):
+    """A job refused for the run's budget; `reason` is the message without any hint."""
+
+    def __init__(self, reason: str, hint: str = ""):
+        super().__init__(reason + hint)
+        self.reason = reason
+
+
+class CeilingReached(OverBudget):
+    def __init__(self, run_id, used: int, ceiling: int):
+        super().__init__(f"run {run_id} is at its ceiling ({used} of {ceiling} tokens used)",
+                         f"; raise it with: trio cap {run_id} <tokens>")
+
+
+class BudgetReserved(OverBudget):
     """Nothing is left to hand out: the rest of the ceiling is reserved by active jobs."""
 
 
@@ -51,6 +66,13 @@ class Jobs:
         fields = team.run_fields(self.config, mode, spend, caller=caller, manager=manager,
                                  workers=workers, cap=cap)
         cwd = os.path.abspath(cwd or os.getcwd())
+        if not os.path.isdir(cwd):
+            raise TrioError(f"no such folder {cwd}")
+        for tool in dict.fromkeys([fields["manager"], *fields["workers"]]):
+            program = self.config["tools"][tool]["bin"]
+            if shutil.which(program) is None:
+                raise TrioError(f"{tool} is on this team but its program '{program}' was not "
+                                "found; install it or choose the team with --manager / --workers")
         return self.store.create_run(cwd=cwd, task=task, **fields)
 
     def stop_run(self, run_id) -> dict:
@@ -168,8 +190,7 @@ class Jobs:
         jobs = self.store.list_jobs(run_id)
         used, ceiling = self._used(jobs), run["ceiling"]
         if ceiling and used >= ceiling:
-            raise TrioError(f"run {run_id} is at its ceiling ({used} of {ceiling} tokens used); "
-                            f"raise it with: trio cap {run_id} <tokens>")
+            raise CeilingReached(run_id, used, ceiling)
         active = sum(1 for j in jobs if j["status"] in ACTIVE)
         if active >= run["parallel"]:
             raise TrioError(f"run {run_id} already has {active} jobs running "

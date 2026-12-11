@@ -1,3 +1,4 @@
+import math
 import tomllib
 from pathlib import Path
 
@@ -89,18 +90,30 @@ def tier_min(a: str, b: str) -> str:
     return a if TIERS.index(a) <= TIERS.index(b) else b
 
 
+MAX_TOKENS = 2 ** 63 - 1   # the most the store can hold
+
+
 def parse_tokens(value) -> int:
     if isinstance(value, bool):
         raise ConfigError(f"bad token count {value!r}")
+    bad = ConfigError(f"bad token count {value!r}: use e.g. 500k or 2M")
     if isinstance(value, int):
+        if abs(value) > MAX_TOKENS:
+            raise bad
         return value
     text = str(value).strip().lower()
     mult = {"k": 1000, "m": 1000000}.get(text[-1:], 1)
     body = text[:-1] if mult != 1 else text
     try:
-        return int(round(float(body) * mult))
+        amount = float(body) * mult
     except ValueError:
-        raise ConfigError(f"bad token count {value!r}: use e.g. 500k or 2M") from None
+        raise bad from None
+    if not math.isfinite(amount) or abs(amount) > MAX_TOKENS:
+        raise bad
+    tokens = int(round(amount))
+    if tokens == 0 and amount != 0:   # 0 means "no ceiling": never reach it by rounding
+        raise ConfigError(f"bad token count {value!r}: less than 1 token; use 0 for no ceiling")
+    return tokens
 
 
 def fmt_tokens(n: int) -> str:
@@ -209,7 +222,9 @@ def load_config(path: Path | None = None) -> dict:
     user = {}
     if path.exists():
         try:
-            user = tomllib.loads(path.read_text())
+            user = tomllib.loads(path.read_bytes().decode("utf-8"))
+        except UnicodeDecodeError:
+            raise ConfigError(f"{path}: not valid UTF-8") from None
         except tomllib.TOMLDecodeError as e:
             raise ConfigError(f"{path}: not valid TOML ({e})") from None
         except OSError as e:

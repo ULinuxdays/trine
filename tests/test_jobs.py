@@ -2,7 +2,7 @@ import json
 import os
 import time
 
-from helpers import TrioTestCase
+from helpers import FAKES, TrioTestCase
 from lookalike import LookAlikes
 from triolib.adapters import get_adapter
 from triolib.config import load_config
@@ -49,6 +49,29 @@ class StartTests(JobsTestCase):
         self.assertEqual((run["id"], run["status"]), ("r1", "active"))
         self.assertEqual(run["cwd"], str(self.tmp))
         self.assertEqual(run["ceiling"], 300000)
+
+    def test_start_run_needs_an_existing_folder(self):
+        missing = self.tmp / "missing"
+        a_file = self.tmp / "a-file"
+        a_file.write_text("x")
+        for cwd in (missing, a_file):
+            with self.assertRaises(TrioError) as e:
+                self.jobs.start_run("pair", cwd=str(cwd))
+            self.assertEqual(str(e.exception), f"no such folder {cwd}")
+        self.assertEqual(self.store.list_runs(), [])
+
+    def test_start_run_needs_every_program_on_the_team(self):
+        self.config_file.write_text(self.config_file.read_text().replace(
+            str(FAKES / "agy"), "/nonexistent/agy"))
+        jobs = self.make()
+        with self.assertRaises(TrioError) as e:
+            jobs.start_run("lead", cwd=str(self.tmp))
+        self.assertEqual(str(e.exception),
+                         "antigravity is on this team but its program '/nonexistent/agy' was not "
+                         "found; install it or choose the team with --manager / --workers")
+        self.assertEqual(self.store.list_runs(), [])
+        run = jobs.start_run("pair", cwd=str(self.tmp), workers=["codex"])
+        self.assertEqual((run["manager"], run["workers"]), ("claude", ["codex", "codex"]))
 
     def test_start_run_cwd_defaults_to_absolute_current(self):
         self.assertEqual(self.jobs.start_run("pair")["cwd"], os.path.abspath(os.getcwd()))

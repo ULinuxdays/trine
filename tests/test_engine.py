@@ -6,7 +6,7 @@ from triolib.config import load_config
 from triolib.team import run_fields
 from triolib.engine import (PLAN_SCHEMA, REVIEW_SCHEMA, VERDICT_SCHEMA, cut, cut_bytes,
                             run_mode)
-from triolib.jobs import BudgetReserved, TrioError
+from triolib.jobs import BudgetReserved, CeilingReached, TrioError
 
 
 RESERVED = ("run r1 has no budget left to hand out: the rest of its ceiling is reserved by jobs "
@@ -115,6 +115,7 @@ class PairTests(unittest.TestCase):
                                  job("", structured=BAD)])
         self.assertEqual(len(fake.calls), 4)
         self.assertEqual(r["status"], "done")
+        self.assertIs(r["unresolved"], True)
         self.assertIn("v2", r["summary"])
         self.assertIn("Unresolved: typo", r["summary"])
 
@@ -279,6 +280,7 @@ class LeadTests(unittest.TestCase):
         fake, r, _ = go("lead", script, rounds=1)
         self.assertEqual(len(fake.calls), 6)   # plan, worker, review, reply, start, review
         self.assertEqual(r["status"], "done")
+        self.assertIs(r["unresolved"], True)
         self.assertIsNone(r["reason"])
         self.assertEqual(r["summary"], "wip\nUnresolved: the manager still wanted 1 follow-ups "
                                        "and 1 new tasks when the review rounds ran out")
@@ -475,8 +477,33 @@ class FailureTests(unittest.TestCase):
     def test_over_cap_elsewhere_stops(self):
         _, r, _ = go("pair", [job("part", status="stopped_over_cap", tokens=1234)])
         self.assertEqual(r["status"], "stopped")
-        self.assertEqual(r["reason"], "job j1 on claude stopped over its cap (1234 tokens); "
-                                      "raise the ceiling with: trio cap r1 <tokens>")
+        self.assertEqual(r["reason"], "job j1 on claude stopped over its cap (1234 tokens)")
+        self.assertIs(r["budget"], True)
+
+    def test_ceiling_and_reservation_are_budget_stops(self):
+        for error, reason in ((CeilingReached("r1", 10, 10),
+                               "run r1 is at its ceiling (10 of 10 tokens used)"),
+                              (BudgetReserved(RESERVED), RESERVED)):
+            fake = FakeJobs([])
+            fake.start = lambda *a, error=error, **kw: (_ for _ in ()).throw(error)
+            r = run_mode(fake, make_run("pair"), "the task", out=lambda line: None)
+            self.assertEqual((r["status"], r["reason"], r["budget"]),
+                             ("stopped", reason, True))
+
+    def test_other_stops_are_not_budget_stops(self):
+        _, r, _ = go("pair", [job("a")], raises_at=1)
+        self.assertNotIn("budget", r)
+        _, r, _ = go("pair", [job("", status="failed", error="boom")])
+        self.assertNotIn("budget", r)
+
+    def test_no_bare_colon_without_an_error(self):
+        for status, error, reason in (("failed", "", "job j1 on claude failed"),
+                                      ("failed", None, "job j1 on claude failed"),
+                                      ("cancelled", "cancelled", "job j1 on claude cancelled"),
+                                      ("timed_out", "no answer within 30 minutes",
+                                       "job j1 on claude timed_out: no answer within 30 minutes")):
+            _, r, _ = go("pair", [job("", status=status, error=error)])
+            self.assertEqual(r["reason"], reason)
 
     def test_trio_error_start(self):
         fake, r, _ = go("pair", [job("a")], raises_at=1)

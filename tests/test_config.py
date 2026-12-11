@@ -48,6 +48,27 @@ class ConfigTests(TrioTestCase):
         self.assertEqual(parse_tokens("2M"), 2000000)
         self.assertEqual(parse_tokens(1200), 1200)
 
+    def test_parse_tokens_refuses_what_is_not_a_count(self):
+        for value in ("inf", "-inf", "nan", "infk", "1e999", "1e999k", "1e30", "9" * 400):
+            with self.assertRaises(ConfigError, msg=value) as cm:
+                parse_tokens(value)
+            self.assertEqual(str(cm.exception), f"bad token count {value!r}: use e.g. 500k or 2M")
+
+    def test_parse_tokens_refuses_an_amount_that_rounds_to_zero(self):
+        for value in ("0.4", "0.0004k"):
+            with self.assertRaises(ConfigError, msg=value) as cm:
+                parse_tokens(value)
+            self.assertEqual(str(cm.exception),
+                             f"bad token count {value!r}: less than 1 token; use 0 for no ceiling")
+        self.assertEqual(parse_tokens("0"), 0)
+        self.assertEqual(parse_tokens("0.6"), 1)
+
+    def test_config_that_is_not_utf8(self):
+        self.config_file.write_bytes(b"default_manager = \"cl\xffaude\"\n")
+        with self.assertRaises(ConfigError) as cm:
+            load_config()
+        self.assertEqual(str(cm.exception), f"{self.config_file}: not valid UTF-8")
+
     def test_fmt_tokens(self):
         self.assertEqual(fmt_tokens(850), "850")
         self.assertEqual(fmt_tokens(151234), "151k")

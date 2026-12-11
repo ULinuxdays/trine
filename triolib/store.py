@@ -84,12 +84,18 @@ def _check(fields, allowed):
 class Store:
     def __init__(self, path: Path | None = None):
         self.path = Path(path) if path else paths.db_path()
-        self.conn = sqlite3.connect(str(self.path), timeout=30,
-                                    isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout = 30000")
-        self.conn.execute("PRAGMA journal_mode = WAL")
-        self.conn.executescript(_SCHEMA)
+        self.conn = None
+        try:
+            self.conn = sqlite3.connect(str(self.path), timeout=30,
+                                        isolation_level=None)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA busy_timeout = 30000")
+            self.conn.execute("PRAGMA journal_mode = WAL")
+            self.conn.executescript(_SCHEMA)
+        except (sqlite3.Error, OSError) as e:
+            if self.conn is not None:
+                self.conn.close()
+            raise paths.StateError(self.path.parent, e) from None
 
     def close(self) -> None:
         self.conn.close()
@@ -207,6 +213,7 @@ class Store:
 def _number(prefix, item_id) -> int:
     """Row number behind an id like 'r3'; -1 (matches nothing) if malformed."""
     text = str(item_id)
-    if text.startswith(prefix) and text[len(prefix):].isdigit():
-        return int(text[len(prefix):])
+    digits = text[len(prefix):]
+    if text.startswith(prefix) and digits.isascii() and digits.isdigit():
+        return int(digits)
     return -1

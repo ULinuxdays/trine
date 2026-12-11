@@ -287,6 +287,33 @@ class DelegateWaitTests(McpTestCase):
         self.assertIn("still", self.refused("reply", {"job": "j1", "message": "again"}))
 
 
+class CancelNoteTests(McpTestCase):
+    def test_cancel_of_a_running_job_says_it_ends_soon(self):
+        self.run_and_job()
+        self.store.update_job("j1", status="running")
+        out = json.loads(self.ok("cancel", {"job": "j1"}))
+        self.assertEqual(out, {"job": "j1", "status": "running",
+                               "note": "cancel requested; the job ends within a few seconds"})
+
+
+class BadInputTests(McpTestCase):
+    def test_ids_with_digits_that_are_not_ascii(self):
+        self.run_and_job()
+        self.assertEqual(self.refused("status", {"run": "r²"}), "no such run r²")
+        self.assertEqual(self.refused("cancel", {"job": "j²"}), "no such job j²")
+        self.assertEqual(self.refused("wait", {"jobs": ["j\u0661"]}), "no such job j\u0661")
+
+    def test_team_start_needs_an_existing_folder(self):
+        missing = self.tmp / "missing"
+        self.assertEqual(self.refused("team_start", {"mode": "lead", "cwd": str(missing)}),
+                         f"no such folder {missing}")
+        self.assertEqual(self.store.list_runs(), [])
+
+    def test_bad_token_counts(self):
+        for cap in ("inf", "nan", "0.4"):
+            self.assertIn("bad token count", self.refused("team_start", {"mode": "lead", "cap": cap}))
+
+
 class WorkerTests(McpTestCase):
     """At worker depth the server offers no tools and refuses every call."""
 
@@ -443,6 +470,19 @@ class ServeTests(McpTestCase):
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "trio")
         self.assertTrue(replies[1]["result"]["isError"])
         self.assertIn("wait_seconds", replies[1]["result"]["content"][0]["text"])
+
+    def test_unusable_state_folder_is_reported_and_the_server_stays_up(self):
+        state = self.tmp / "state-file"
+        state.write_text("not a folder")
+        os.environ["TRIO_HOME"] = str(state)
+        call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "status", "arguments": {}}}
+        with contextlib.redirect_stderr(io.StringIO()):
+            replies = self.serve(json.dumps(call) + "\n" + self.init_line(4))
+        self.assertTrue(replies[0]["result"]["isError"])
+        text = replies[0]["result"]["content"][0]["text"]
+        self.assertTrue(text.startswith(f"cannot use the state folder {state}: "), text)
+        self.assertEqual(replies[1]["result"]["serverInfo"]["name"], "trio")
 
     def test_broken_config_worker_uses_default_max_depth(self):
         self.config_file.write_text("wait_seconds = -1\n")

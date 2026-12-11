@@ -131,6 +131,12 @@ class RunJobTests(RunnerTestCase):
         [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
         self.assertEqual(call["env"]["TRIO_DEPTH"], "2")
 
+    def test_depth_that_is_not_a_number_reads_as_zero(self):
+        os.environ["TRIO_DEPTH"] = "abc"
+        self.assertEqual(run_job(self.job()), "done")
+        [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+        self.assertEqual(call["env"]["TRIO_DEPTH"], "1")
+
     def test_model_from_tier(self):
         self.config(extra='[tools.claude.models]\nlow = "sonnet"\n')
         run_job(self.job())
@@ -234,7 +240,8 @@ class RunJobTests(RunnerTestCase):
         j = self.job(cap=100)
         self.assertEqual(run_job(j), "stopped_over_cap")
         job = self.get(j)
-        self.assertEqual(job["status"], "stopped_over_cap")
+        self.assertEqual((job["status"], job["error"]),
+                         ("stopped_over_cap", "stopped over its cap of 100 tokens"))
         self.assertGreater(job["usage"].counted(), 100)
         self.assertLess(len(paths.log_path(j).read_text().splitlines()), 5)
 
@@ -255,7 +262,13 @@ class RunJobTests(RunnerTestCase):
         started = time.monotonic()
         self.assertEqual(run_job(j), "timed_out")
         self.assertLess(time.monotonic() - started, 2)
-        self.assertEqual(self.get(j)["status"], "timed_out")
+        self.assertEqual((self.get(j)["status"], self.get(j)["error"]),
+                         ("timed_out", "no answer within 0.01 minutes"))
+
+    def test_time_limit_in_the_reason(self):
+        self.assertEqual(runner.timeout_reason(30), "no answer within 30 minutes")
+        self.assertEqual(runner.timeout_reason(30.0), "no answer within 30 minutes")
+        self.assertEqual(runner.timeout_reason(0.5), "no answer within 0.5 minutes")
 
     def test_tool_ignoring_sigterm_is_killed_after_grace(self):
         stubborn = self.tmp / "stubborn"
@@ -643,6 +656,7 @@ class ProcessTests(RunnerTestCase):
         self.assertEqual(self.get(j)["status"], "running")
         os.kill(pid, signal.SIGTERM)
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "cancelled", 8))
+        self.assertEqual(self.get(j)["error"], "cancelled")
         self.assertEqual(self.fakes_alive(), [])
         self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
 

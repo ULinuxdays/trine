@@ -11,11 +11,14 @@ from .config import DEFAULTS, ConfigError, fmt_tokens, load_config, parse_tokens
 from .context import worker_context
 from .engine import run_mode
 from .jobs import Jobs, TrioError, usage_line
+from .paths import StateError
 from .store import ACTIVE
 
 REPO = Path(__file__).resolve().parent.parent   # the folder holding the launcher
 INTERRUPT_WAIT_SECONDS = 10
-EXIT_DONE, EXIT_STOPPED, EXIT_ERROR, EXIT_INTERRUPTED = 0, 1, 2, 130
+EXIT_DONE, EXIT_STOPPED, EXIT_ERROR, EXIT_UNRESOLVED, EXIT_INTERRUPTED = 0, 1, 2, 3, 130
+CANNOT_CONTINUE = ("this run cannot be continued from the terminal: "
+                   "start it again with a higher --cap")
 
 say = functools.partial(print, flush=True)   # progress must reach a pipe as it happens
 
@@ -42,7 +45,7 @@ def _run_status(jobs: Jobs, run_id: str) -> dict:
 # -- run
 
 
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def _ignore_stop_signals() -> None:
@@ -57,9 +60,15 @@ def _interrupt(signum, frame):
 
 def _silence_stdout() -> None:
     """The reader went away: send what is still buffered to /dev/null so exit stays quiet."""
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):   # no file behind it: nothing to redirect
+        return
     devnull = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(devnull, sys.stdout.fileno())
-    os.close(devnull)
+    try:
+        os.dup2(devnull, fd)
+    finally:
+        os.close(devnull)
 
 
 def cmd_run(jobs: Jobs, args) -> int:
@@ -69,15 +78,18 @@ def cmd_run(jobs: Jobs, args) -> int:
     cap = None if args.cap is None else parse_tokens(args.cap)
     workers = [w.strip() for w in args.workers.split(",") if w.strip()] if args.workers else None
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
-    if not os.path.isdir(cwd):
-        raise TrioError(f"no such folder {cwd}")
 
-    run = jobs.start_run(args.mode, args.spend, cwd=cwd, task=task, manager=args.manager,
-                         workers=workers, cap=cap)
-    saved = {}
+    saved, run = {}, None
     try:
         for sig in STOP_SIGNALS:
             saved[sig] = signal.signal(sig, _interrupt)
+        # Hold stop signals until the run exists, so one cannot leave it behind unstopped.
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            run = jobs.start_run(args.mode, args.spend, cwd=cwd, task=task,
+                                 manager=args.manager, workers=workers, cap=cap)
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
         say(f"run {run['id']} · {run['mode']} · {run['spend']} · "
             f"ceiling {_ceiling(run['ceiling'])}")
         result = run_mode(jobs, run, task, out=say)
@@ -88,24 +100,34 @@ def cmd_run(jobs: Jobs, args) -> int:
         if result["summary"]:
             say(result["summary"])
         usage = usage_line(_run_status(jobs, run["id"]))
+        if result["status"] == "done" and result.get("unresolved"):
+            say(f"done, unresolved · {usage}")
+            return EXIT_UNRESOLVED
         if result["status"] == "done":
             say(f"done · {usage}")
             return EXIT_DONE
-        say(f"stopped: {result['reason']} · {usage}")
+        reason = result["reason"]
+        if result.get("budget"):
+            reason += f"; {CANNOT_CONTINUE}"
+        say(f"stopped: {reason} · {usage}")
         return EXIT_STOPPED
     except KeyboardInterrupt:
         _ignore_stop_signals()
+        if run is None:
+            return EXIT_INTERRUPTED
         _stop_interrupted(jobs, run["id"])
         return EXIT_INTERRUPTED
     except BrokenPipeError:   # e.g. `trio run … | head -1`: stop the run, say nothing more
         _ignore_stop_signals()
+        if run is not None:
+            _stop_and_wait(jobs, run["id"])
         _silence_stdout()
-        _stop_and_wait(jobs, run["id"])
         return EXIT_STOPPED
     except BaseException:   # never leave jobs spending behind an unexpected error
         _ignore_stop_signals()
-        jobs.store.rollback_open_transaction()
-        jobs.stop_run(run["id"])
+        if run is not None:
+            jobs.store.rollback_open_transaction()
+            jobs.stop_run(run["id"])
         raise
     finally:
         for sig, handler in saved.items():
@@ -129,7 +151,7 @@ def _stop_interrupted(jobs: Jobs, run_id: str) -> None:
 def _say_quietly(line: str) -> None:
     try:
         say(line)
-    except BrokenPipeError:
+    except OSError:   # a closed pipe, or a terminal that is gone (EIO)
         _silence_stdout()
 
 
@@ -169,7 +191,10 @@ def cmd_stop(jobs: Jobs, args) -> int:
         print(f"run {jobs.stop_run(target)['id']} stopped")
     elif target.startswith("j"):
         job = jobs.cancel(target)
-        print(f"job {job['id']} {job['status']}")
+        if job["status"] in ACTIVE:
+            print(f"job {job['id']}: cancel requested; it stops within a few seconds")
+        else:
+            print(f"job {job['id']} {job['status']}")
     else:
         raise TrioError(f"cannot stop {target!r}: give a run id such as r1 "
                         "or a job id such as j1")
@@ -268,6 +293,9 @@ def main(argv: "list[str] | None" = None) -> int:
                 jobs.store.close()
         sys.stdout.flush()   # so a closed pipe shows up here, not as noise at exit
         return code
+    except StateError as e:
+        print(f"trio: {e}", file=sys.stderr)
+        return EXIT_STOPPED
     except (TrioError, ConfigError) as e:
         print(f"trio: {e}", file=sys.stderr)
         return EXIT_ERROR

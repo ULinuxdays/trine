@@ -69,6 +69,19 @@ def pid_alive(pid: int) -> bool:
 OWN_PYTHONPATH = "TRIO_OWN_PYTHONPATH"   # the person's PYTHONPATH (JSON; null when unset)
 
 
+def claimed_depth(environ) -> int:
+    """The worker depth the environment claims; 0 when it claims none or nonsense."""
+    try:
+        return int(environ["TRIO_DEPTH"])
+    except (KeyError, ValueError):
+        return 0
+
+
+def timeout_reason(minutes) -> str:
+    shown = int(minutes) if float(minutes).is_integer() else minutes
+    return f"no answer within {shown} minutes"
+
+
 def spawn_runner(job_id: str) -> int:
     env = dict(os.environ)
     package_parent = str(Path(__file__).resolve().parent.parent)
@@ -143,7 +156,7 @@ class _Job:
             spec.schema_file = str(schema_file)
 
         self.env = tool_environment(os.environ, TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
-                                    TRIO_DEPTH=str(int(os.environ.get("TRIO_DEPTH") or 0) + 1))
+                                    TRIO_DEPTH=str(claimed_depth(os.environ) + 1))
         self.err_file = paths.err_path(self.id)
         try:
             stopped = self.turn(spec, "wb")
@@ -159,8 +172,16 @@ class _Job:
                 except _NotStarted as e:
                     return self.finish("failed", str(e))
         if stopped:
-            return self.finish(stopped)
+            return self.finish(stopped, self.stop_text(stopped, cfg["job_timeout_minutes"]))
         return self.finish(*self.outcome(self.returncode, self.err_file))
+
+    def stop_text(self, stopped: str, minutes) -> str:
+        """The reason stored with a stop."""
+        if stopped == "timed_out":
+            return timeout_reason(minutes)
+        if stopped == "stopped_over_cap":
+            return f"stopped over its cap of {self.job['cap']} tokens"
+        return stopped
 
     def turn(self, spec: JobSpec, err_mode: str) -> "str | None":
         """Start the tool once and pump it to its end; a stop status if cancel or a limit ended it."""
