@@ -201,14 +201,6 @@ class Store:
         rows = self.conn.execute(sql, args).fetchall()
         return [dict(r) for r in reversed(rows)]
 
-    # -- usage
-
-    def usage_by_tool(self, run_id) -> dict[str, Usage]:
-        totals: dict[str, Usage] = {}
-        for job in self.list_jobs(run_id):
-            totals[job["tool"]] = totals.get(job["tool"], Usage()) + job["usage"]
-        return totals
-
 
 def _number(prefix, item_id) -> int:
     """Row number behind an id like 'r3'; -1 (matches nothing) if malformed."""

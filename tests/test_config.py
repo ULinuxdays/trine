@@ -3,7 +3,7 @@ import unittest
 
 from helpers import TrioTestCase
 from triolib.config import (ConfigError, canonical_tool, fmt_tokens,
-                            load_config, parse_tokens, tier_min)
+                            load_config, parse_tokens)
 from triolib import paths
 
 
@@ -40,9 +40,9 @@ class ConfigTests(TrioTestCase):
             canonical_tool("gpt")
         self.assertIn("use claude, codex or antigravity", str(cm.exception))
 
-    def test_tier_min(self):
-        self.assertEqual(tier_min("high", "low"), "low")
-        self.assertEqual(tier_min("medium", "max"), "medium")
+    def test_unused_helpers_are_gone(self):
+        from triolib import config
+        self.assertFalse(hasattr(config, "tier_min"))
 
     def test_parse_tokens(self):
         self.assertEqual(parse_tokens("500k"), 500000)

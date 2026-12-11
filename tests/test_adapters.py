@@ -321,10 +321,11 @@ class CommandTests(unittest.TestCase):
     def test_flags(self):
         self.assertEqual(get_adapter("antigravity").name, "antigravity")
         self.assertEqual(get_adapter("agy").name, "antigravity")
-        codex = get_adapter("codex")
-        self.assertTrue(codex.cumulative and not codex.live_usage)
-        self.assertTrue(get_adapter("claude").live_usage)
-        self.assertTrue(get_adapter("antigravity").live_usage)
+        self.assertTrue(get_adapter("codex").cumulative)
+        self.assertFalse(get_adapter("claude").cumulative)
+        self.assertFalse(get_adapter("antigravity").cumulative)
+        for tool in ("claude", "codex", "antigravity"):
+            self.assertFalse(hasattr(get_adapter(tool), "live_usage"), tool)
 
     def test_read_only_note(self):
         self.assertEqual(get_adapter("antigravity").read_only_note, AGY_NOTE)

@@ -275,6 +275,8 @@ restriction on `delegate`.
   refuses to start or change runs.
 - **Waiting:** `delegate` returns at once with a job id and `wait` blocks for a
   bounded time, so no tool's MCP timeout is hit.
+- **Module path:** the runner is started with `-P`, so nothing in the working
+  folder can be imported by trio, and trio's own path is not passed to the tools.
 
 ### Limits to know up front
 
@@ -289,6 +291,11 @@ restriction on `delegate`.
 - A read-only Antigravity job (a checker, a council answer) cannot run
   commands. A person can allow specific ones in Antigravity's own settings
   (`permissions.allow`); trio does not.
+- A `trio run` that stops at its ceiling cannot be continued: start it again
+  with a higher `--cap`. `trio cap` is for a run an agent inside a tool is
+  still driving.
+- A run driven from inside a tool stays `active` in `trio status` after the
+  agent is done.
 
 ### How it gets made
 
@@ -352,8 +359,9 @@ restriction on `delegate`.
   produces two worker jobs and one review, all visible in `trio status`.
 - From inside each of the three tools in turn: "use trio, low spend: ask the
   other two what 2+2 is". Jobs appear in `trio status`, answers come back.
-- Ceiling: `--cap 1` makes the second job refuse with a clear message, and
-  `trio cap <run> 100000` lets it continue.
+- Ceiling: `--cap 1` stops the first job over its cap with a clear message. From
+  inside a tool, `trio cap <run> 100000` lets the manager go on; a `trio run` is
+  started again with a higher `--cap`.
 - Depth: a worker asked to start a team is refused.
 - `trio setup --remove` leaves no MCP entry or skill behind in any tool.
 

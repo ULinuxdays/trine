@@ -6,7 +6,6 @@ from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_sessi
 
 class CodexAdapter(Adapter):
     name = "codex"
-    live_usage = False
     cumulative = True
     read_only_commands = True
 

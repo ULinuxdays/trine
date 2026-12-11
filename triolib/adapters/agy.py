@@ -6,7 +6,6 @@ from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_sessi
 
 class AgyAdapter(Adapter):
     name = "antigravity"
-    live_usage = True
     cumulative = False
     read_only_note = ("This job cannot run shell commands or use tools that need approval: "
                       "one attempt ends the job with no answer. Read files instead, and say "

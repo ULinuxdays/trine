@@ -53,14 +53,18 @@ def _tool(name, description, required=(), **properties):
                             "required": list(required), "additionalProperties": False}}
 
 
+def _seconds(n) -> str:
+    return str(int(n)) if float(n).is_integer() else str(n)
+
+
 _RUN_OPT = "Run id such as r1; defaults to the run this agent is working in."
 
 TOOLS = [
     _tool("team_start",
           "Start a trio team run and get the role sheet that says what to do next.", ["mode"],
           mode=_name("Team mode from the config, such as lead, council, relay or pair."),
-          spend=_text("Spend level that sets tiers, limits and the token ceiling.",
-                      minLength=1, default="low"),
+          spend=_text("Spend level that sets tiers, limits and the token ceiling: "
+                      "low, medium, high or max.", minLength=1, default="low"),
           task=_text("The overall task the team is working on."),
           cap={"type": ["integer", "string"],
                "description": "Token ceiling for the run, such as 500000 or \"500k\"; "
@@ -74,8 +78,9 @@ TOOLS = [
           run=_name("Run id such as r1, from team_start."),
           tool=_name("Tool to do the job: claude, codex or antigravity."),
           task=_text("Everything the tool needs to know to do the job."),
-          role={"type": "string", "enum": ["worker", "checker"], "default": "worker",
-                "description": "worker does the work; checker reviews it read-only."},
+          role={"type": "string", "enum": ["worker", "checker", "manager"], "default": "worker",
+                "description": "worker does the work; checker reviews it read-only; manager "
+                               "plans or merges read-only at the manager's tier."},
           tier={"type": "string", "enum": list(TIERS),
                 "description": "Effort tier; lowered to the run's limit for the role."},
           read_only={"type": "boolean",
@@ -83,7 +88,9 @@ TOOLS = [
           board={"type": "boolean", "default": True,
                  "description": "Set false to hide the run's board from this job, for example "
                                 "for independent first answers in council mode."}),
-    _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages.",
+    _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages. "
+                  f"Returns after at most {_seconds(DEFAULTS['wait_seconds'])} seconds even if "
+                  "jobs are still running: call it again until no job is queued or running.",
           ["jobs"],
           jobs={"type": "array", "items": {"type": "string", "minLength": 1},
                 "minItems": 1, "maxItems": MAX_WAIT_JOBS,

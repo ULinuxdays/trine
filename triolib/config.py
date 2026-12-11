@@ -86,10 +86,6 @@ def canonical_tool(name: str) -> str:
     return key
 
 
-def tier_min(a: str, b: str) -> str:
-    return a if TIERS.index(a) <= TIERS.index(b) else b
-
-
 MAX_TOKENS = 2 ** 63 - 1   # the most the store can hold
 
 

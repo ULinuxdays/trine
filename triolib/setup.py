@@ -87,6 +87,11 @@ def _linked_skill(tool: str, folder: Path, out) -> bool:
     return False
 
 
+def _links_to(link: Path, target: Path) -> bool:
+    """Whether the link at `link` leads to `target` (trio's own launcher)."""
+    return os.path.realpath(link) == os.path.realpath(target)
+
+
 def _load(out):
     try:
         return load_config()
@@ -95,13 +100,20 @@ def _load(out):
         return None
 
 
+def _same_file_text(a: Path, b: Path) -> bool:
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
 def _found(config: dict) -> dict[str, bool]:
     return {tool: shutil.which(_bin(config, tool)) is not None for tool in TOOLS}
 
 
 def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
     if remove:
-        return _remove(home, out)
+        return _remove(repo, home, out)
     ok = True
     path = config_path()
     if path.is_symlink() and not path.exists():
@@ -161,6 +173,9 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
     if link.exists() and not link.is_symlink():
         out(f"✗ link: {link} exists and is not a link; remove it yourself")
         ok = False
+    elif link.is_symlink() and not _links_to(link, target):
+        out(f"✗ link: {link} points to {os.readlink(link)}, not this repo's trio; left alone")
+        ok = False
     else:
         try:
             link.parent.mkdir(parents=True, exist_ok=True)
@@ -175,7 +190,7 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
     return 0 if ok else 1
 
 
-def _remove(home: Path, out) -> int:
+def _remove(repo: Path, home: Path, out) -> int:
     ok = True
     config = _load(out)
     if config is None:
@@ -209,7 +224,10 @@ def _remove(home: Path, out) -> int:
             ok = False
 
     link = _link(home)
-    if link.is_symlink():
+    if link.is_symlink() and not _links_to(link, repo / "trio"):
+        out(f"✗ link: {link} points to {os.readlink(link)}, not this repo's trio; left alone")
+        ok = False
+    elif link.is_symlink():
         try:
             link.unlink()
             out(f"✓ link: removed {link}")
@@ -259,8 +277,12 @@ def doctor(home: Path, out=print) -> int:
             done, text = False, "run trio setup"
         check(tool, "trio registered", done, "" if done else text)
         skill = skill_dirs(home)[tool] / "SKILL.md"
-        check(tool, "skill installed", skill.is_file(), str(skill) if skill.is_file()
-              else f"{skill} missing; run trio setup")
+        if not skill.is_file():
+            check(tool, "skill installed", False, f"{skill} missing; run trio setup")
+        elif not _same_file_text(skill, REPO / "skill" / "SKILL.md"):
+            check(tool, "skill installed", False, f"{skill} is out of date; run trio setup")
+        else:
+            check(tool, "skill installed", True, str(skill))
 
     link = _link(home)
     if link.is_symlink():

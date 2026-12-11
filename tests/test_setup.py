@@ -142,12 +142,28 @@ class SetupTests(SetupTestCase):
         self.assertEqual(self.setup(), 0, self.lines)
         self.assertEqual(self.config_file.read_text(), edited)
 
-    def test_stale_link_is_replaced(self):
+    def test_link_to_this_repo_is_replaced(self):
         self.write_config()
         self.link().parent.mkdir(parents=True)
-        self.link().symlink_to(self.tmp / "gone")
+        self.link().symlink_to(REPO / "skill" / ".." / "trio")
         self.assertEqual(self.setup(), 0, self.lines)
         self.assertEqual(Path(os.readlink(self.link())), REPO / "trio")
+        self.assertIn(f"✓ link: {self.link()} → {REPO / 'trio'}", self.lines)
+
+    def test_link_elsewhere_is_left_alone(self):
+        self.write_config()
+        self.link().parent.mkdir(parents=True)
+        for target in (self.tmp / "other-trio", self.tmp / "gone"):
+            if target.name == "other-trio":
+                target.write_text("#!/bin/sh\n")
+            self.link().unlink(missing_ok=True)
+            self.link().symlink_to(target)
+            self.assertEqual(self.setup(), 1, self.lines)
+            self.assertEqual(Path(os.readlink(self.link())), target)
+            self.assertIn(f"✗ link: {self.link()} points to {target}, not this repo's trio; "
+                          "left alone", self.lines)
+            for f in self.skill_files():
+                self.assertTrue(f.exists())
 
     def test_file_at_link_path_is_left(self):
         self.write_config()
@@ -309,6 +325,16 @@ class RemoveTests(SetupTestCase):
         self.assertIn(f"✗ link: {self.link()} exists and is not a link; remove it yourself",
                       self.lines)
 
+    def test_remove_leaves_a_link_elsewhere(self):
+        other = self.tmp / "other-trio"
+        other.write_text("#!/bin/sh\n")
+        self.link().unlink()
+        self.link().symlink_to(other)
+        self.assertEqual(self.setup(remove=True), 1)
+        self.assertEqual(Path(os.readlink(self.link())), other)
+        self.assertIn(f"✗ link: {self.link()} points to {other}, not this repo's trio; "
+                      "left alone", self.lines)
+
     def test_remove_ignores_unregister_failures(self):
         os.environ.update(FAKE_EXIT="1", FAKE_STDERR="no such server")
         self.assertEqual(self.setup(remove=True), 0, self.lines)
@@ -372,6 +398,16 @@ class DoctorTests(SetupTestCase):
         self.assertTrue(any(os.environ["TRIO_HOME"] in line for line in info))
         self.assertTrue(any(str(self.link()) in line and "this repo" in line for line in info))
 
+    def test_out_of_date_skill_copy(self):
+        self.assertEqual(self.setup(), 0, self.lines)
+        os.environ["FAKE_MCP_LIST"] = "1"
+        stale = skill_dirs(self.user_home)["codex"] / "SKILL.md"
+        stale.write_text(SKILL.read_text() + "old line\n")
+        self.assertEqual(self.doctor(), 1)
+        self.assertEqual(self.crosses(), [f"✗ codex skill installed: {stale} is out of date; "
+                                          "run trio setup"])
+        self.assertEqual(len(self.ticks()), 14)
+
     def test_missing_tool(self):
         self.assertEqual(self.setup(), 0, self.lines)
         self.write_bins(codex="/nonexistent")
@@ -428,7 +464,7 @@ class SkillTests(SetupTestCase):
         self.assertRegex(front, r"(?m)^description: .*\S")
 
     def test_short(self):
-        self.assertLess(len(self.text.splitlines()), 120)
+        self.assertLess(len(self.text.splitlines()), 140)
 
     def test_names_modes_and_marker(self):
         for name in [t["name"] for t in mcp_server.TOOLS] + list(RECIPES):
@@ -439,6 +475,28 @@ class SkillTests(SetupTestCase):
         names = [row[0].strip("`") for row in self.table_rows()
                  if len(row) == 2 and row[0].startswith("`")]
         self.assertEqual(names, [t["name"] for t in mcp_server.TOOLS])
+
+    def test_tool_table_lists_every_argument(self):
+        rows = {row[0].strip("`"): row[1] for row in self.table_rows()
+                if len(row) == 2 and row[0].startswith("`")}
+        for tool in mcp_server.TOOLS:
+            schema = tool["inputSchema"]
+            listed = rows[tool["name"]].split("(", 1)[1].split(")", 1)[0]
+            required, _, optional = listed.partition("optional")
+            self.assertEqual(re.findall(r"`(\w+)`", required), schema["required"], tool["name"])
+            self.assertEqual(re.findall(r"`(\w+)`", optional),
+                             [a for a in schema["properties"] if a not in schema["required"]],
+                             tool["name"])
+
+    def test_rules(self):
+        rules = " ".join(self.text.split("## Rules", 1)[1].split("##")[0].split())
+        for line in (
+                "A read-only job can still run commands only on codex (its sandbox). On claude "
+                "and antigravity it can only read, so give a check that needs tests run to codex.",
+                f"`wait` returns after at most {DEFAULTS['wait_seconds']} seconds even if jobs "
+                "are still running: call it again until no job is queued or running.",
+                "tell the user (`trio cap` raises it). Never raise it yourself."):
+            self.assertIn(line, rules)
 
     def test_spend_table_matches_defaults(self):
         rows = {row[0].strip("`"): row for row in self.table_rows()}
@@ -471,7 +529,7 @@ class SkillTests(SetupTestCase):
 class ReadmeTests(SetupTestCase):
     def test_readme(self):
         text = (REPO / "README.md").read_text()
-        self.assertLess(len(text.splitlines()), 90)
+        self.assertLess(len(text.splitlines()), 100)
         for word in ("./trio setup", "trio doctor", "trio setup --remove", "trio run",
                      "trio status", "trio log", "trio stop", "trio cap"):
             self.assertIn(word, text)
@@ -480,8 +538,48 @@ class ReadmeTests(SetupTestCase):
         text = (REPO / "README.md").read_text()
         limits = " ".join(text.split("## Known limits")[1].split("##")[0].split())
         self.assertIn(
-            "- Antigravity cannot run commands in a read-only job (a checker, a council answer): "
-            "it refuses what nobody is there to approve. trio tells the worker so, and if a call "
+            "- A read-only job (a checker, a council answer) can run commands only on Codex. "
+            "Claude refuses them and carries on; Antigravity refuses what nobody is there to "
+            "approve. trio tells the worker so, and if a call "
             "is refused anyway it asks once more for an answer. To allow a command, add a rule "
             "to Antigravity's own settings, for example `command(pytest)` under "
             "`permissions.allow`.", limits)
+
+    def test_readme_lines_of_this_wave(self):
+        text = (REPO / "README.md").read_text()
+        flat = " ".join(text.split())
+        limits = " ".join(text.split("## Known limits")[1].split("##")[0].split())
+        for line in (
+                "It needs Linux, Python 3.11 or newer at `/usr/bin/python3` (standard library "
+                "only), and the tools you put on a team, signed in.",
+                "`trio run` exits 0 when done, 3 when done with review issues left unresolved, "
+                "1 when stopped or failed, 2 on bad usage, 130 when interrupted.",
+                "The first time, your tool may ask you to approve trio's tools; allow them."):
+            self.assertIn(line, flat)
+        self.assertIn("trio cap r7 2M         # raise the ceiling of a run an agent is still "
+                      "driving (0 for none)", text)
+        for line in (
+                "- A `trio run` that stops at its ceiling cannot be continued: start it again "
+                "with a higher `--cap`. `trio cap` is for a run an agent inside a tool is still "
+                "driving.",
+                "- A run driven from inside a tool stays `active` in `trio status` after the "
+                "agent is done.",
+                "- Workers are kept from starting teams by their environment and their place in "
+                "the process tree; a worker that detaches itself from both is not caught."):
+            self.assertIn(line, limits)
+
+
+class DesignDocTests(SetupTestCase):
+    def test_lines_of_this_wave(self):
+        text = (REPO / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
+        flat = " ".join(text.split())
+        self.assertNotIn("makes the second job refuse", flat)
+        for line in (
+                "- Ceiling: `--cap 1` stops the first job over its cap with a clear message. From "
+                "inside a tool, `trio cap <run> 100000` lets the manager go on; a `trio run` is "
+                "started again with a higher `--cap`.",
+                "- **Module path:** the runner is started with `-P`, so nothing in the working "
+                "folder can be imported by trio, and trio's own path is not passed to the tools.",
+                "A `trio run` that stops at its ceiling cannot be continued",
+                "stays `active` in `trio status` after the agent is done"):
+            self.assertIn(line, flat)

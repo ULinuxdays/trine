@@ -36,6 +36,15 @@ class StoreTests(TrioTestCase):
         base.update(kw)
         return self.store.create_run(**base)
 
+    def test_unused_helpers_are_gone(self):
+        self.assertFalse(hasattr(Store, "usage_by_tool"))
+
+    def test_jobs_listed_in_order(self):
+        self.run1()
+        self.store.create_job(run_id="r1", tool="codex")
+        self.store.create_job(run_id="r1", tool="codex")
+        self.assertEqual([j["id"] for j in self.store.list_jobs("r1")], ["j1", "j2"])
+
     def test_ids_take_only_ascii_digits(self):
         self.run1()
         self.assertEqual(self.store.get_run("r1")["id"], "r1")
@@ -88,17 +97,6 @@ class StoreTests(TrioTestCase):
         self.assertIsNone(self.store.get_job("j9"))
         with self.assertRaisesRegex(ValueError, "bogus"):
             self.store.update_job("j1", bogus=1)
-
-    def test_usage_by_tool(self):
-        self.run1()
-        self.store.create_job(run_id="r1", tool="codex")
-        self.store.create_job(run_id="r1", tool="codex")
-        self.store.update_job("j1", usage=Usage(5, 1, 2))
-        self.assertEqual(self.store.usage_by_tool("r1"), {"codex": Usage(5, 1, 2)})
-        self.store.update_job("j2", usage=Usage(1, 1, 1, True))
-        self.assertEqual(self.store.usage_by_tool("r1"),
-                         {"codex": Usage(6, 2, 3, True)})
-        self.assertEqual([j["id"] for j in self.store.list_jobs("r1")], ["j1", "j2"])
 
     def test_messages(self):
         self.run1()

@@ -7,7 +7,7 @@ import time
 from helpers import TrioTestCase
 from lookalike import LookAlikes
 from triolib import __version__
-from triolib.config import load_config
+from triolib.config import DEFAULTS, load_config
 from triolib.jobs import Jobs
 from triolib.mcp_server import _HANDLERS, PROTOCOLS, RESULT_LIMIT, TOOLS, handle, serve
 from triolib.store import Store
@@ -133,6 +133,17 @@ class SchemaTests(McpTestCase):
             for name, prop in schema["properties"].items():
                 self.assertTrue(prop["description"].strip(), (tool["name"], name))
 
+    def test_spend_names_the_levels(self):
+        [start] = [t for t in TOOLS if t["name"] == "team_start"]
+        self.assertIn("low, medium, high or max", start["inputSchema"]["properties"]["spend"]
+                      ["description"])
+
+    def test_wait_says_it_returns_early(self):
+        [wait] = [t for t in TOOLS if t["name"] == "wait"]
+        self.assertIn(f"Returns after at most {DEFAULTS['wait_seconds']} seconds even if jobs "
+                      "are still running: call it again until no job is queued or running.",
+                      wait["description"])
+
     def test_every_tool_has_a_handler(self):
         self.assertEqual(set(_HANDLERS), {t["name"] for t in TOOLS})
 
@@ -216,6 +227,17 @@ class DelegateWaitTests(McpTestCase):
                          ("checker", "antigravity", "medium"))
         self.assertIn("medium", job["note"])
 
+    def test_delegate_as_manager(self):
+        self.run_and_job()
+        job = json.loads(self.ok("delegate", {"run": "r1", "tool": "claude", "task": "plan it",
+                                              "role": "manager"}))
+        self.assertEqual((job["role"], job["tier"]), ("manager", "medium"))
+        self.assertIs(self.store.get_job(job["job"])["read_only"], True)
+        self.store.update_job("j1", status="done")
+        job = json.loads(self.ok("delegate", {"run": "r1", "tool": "codex", "task": "merge",
+                                              "role": "manager", "tier": "max"}))
+        self.assertEqual(job["tier"], "medium")
+
     def test_delegate_board_flag(self):
         self.ok("team_start", {"mode": "council"})
         self.store.post("r1", "user", "earlier answer")
@@ -233,7 +255,9 @@ class DelegateWaitTests(McpTestCase):
         self.ok("team_start", {"mode": "lead"})
         text = self.refused("delegate", {"run": "r1", "tool": "codex"})
         self.assertIn("task", text)
-        self.refused("delegate", {"run": "r1", "tool": "codex", "task": "x", "role": "manager"})
+        self.assertIn("one of worker, checker, manager",
+                      self.refused("delegate", {"run": "r1", "tool": "codex", "task": "x",
+                                                "role": "boss"}))
         self.assertIn("r9", self.refused("delegate", {"run": "r9", "tool": "codex",
                                                       "task": "x"}))
         self.assertIn("gpt", self.refused("delegate", {"run": "r1", "tool": "gpt",

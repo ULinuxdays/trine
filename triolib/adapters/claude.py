@@ -12,7 +12,6 @@ def _usage(u: dict) -> Usage:
 
 class ClaudeAdapter(Adapter):
     name = "claude"
-    live_usage = True
     cumulative = False
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":
