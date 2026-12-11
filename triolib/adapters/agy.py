@@ -8,6 +8,9 @@ class AgyAdapter(Adapter):
     name = "antigravity"
     live_usage = True
     cumulative = False
+    read_only_note = ("This job cannot run shell commands or use tools that need approval: "
+                      "one attempt ends the job with no answer. Read files instead, and say "
+                      "what you could not check.")
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":
         cmd = [bin, "-p", dash_safe(spec.prompt), "--output-format", "stream-json",

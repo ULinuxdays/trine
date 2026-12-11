@@ -30,6 +30,7 @@ class Adapter:
     name: str
     live_usage: bool
     cumulative: bool = False
+    read_only_note: str = ""   # a rule line for this tool's read-only jobs
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":
         raise NotImplementedError

@@ -4,6 +4,7 @@ import time
 
 from helpers import TrioTestCase
 from lookalike import LookAlikes
+from triolib.adapters import get_adapter
 from triolib.config import load_config
 from triolib.jobs import MAX_PROMPT_BYTES, Jobs, TrioError, usage_line
 from triolib.store import Store
@@ -84,6 +85,16 @@ class StartTests(JobsTestCase):
         job = self.jobs.start("r1", "codex", "look", read_only=True)
         self.assertIs(job["read_only"], True)
         self.assertIn("read-only job", job["prompt"])
+
+    def test_read_only_note_of_the_tool(self):
+        note = get_adapter("antigravity").read_only_note
+        self.assertTrue(note)
+        self.jobs.start_run("lead")
+        self.assertIn(note, self.jobs.start("r1", "antigravity", "look", read_only=True)["prompt"])
+        self.assertNotIn(note, self.jobs.start("r1", "codex", "look", read_only=True)["prompt"])
+        self.finish("j1")
+        self.finish("j2")
+        self.assertNotIn(note, self.jobs.start("r1", "agy", "do", read_only=False)["prompt"])
 
     def test_unknown_role(self):
         self.jobs.start_run("lead")

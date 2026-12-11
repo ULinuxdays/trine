@@ -75,7 +75,7 @@ def _subagent_line(n: int) -> str:
 
 
 def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
-          read_only=False) -> str:
+          read_only=False, tool_note: str = "") -> str:
     """A worker's prompt; `board` None means the board is not shown to this job."""
     budget = f"Budget: about {fmt_tokens(cap)} tokens for this job." if cap \
         else "Budget: no fixed limit."
@@ -83,6 +83,8 @@ def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
     if read_only:
         rules.append("This is a read-only job: do not change any files. "
                      "Give your answer in your final message.")
+        if tool_note:
+            rules.append(tool_note)
     rules.append("Do not call trio's tools or the trio command: they are not available "
                  "to workers.")
     if board is None:

@@ -8,6 +8,8 @@ from triolib.usage import Usage
 SCHEMA = {"type": "object", "properties": {"filename": {"type": "string"}}}
 FORBIDDEN = ("--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
              "bypassPermissions", "danger-full-access")
+AGY_NOTE = ("This job cannot run shell commands or use tools that need approval: one attempt "
+            "ends the job with no answer. Read files instead, and say what you could not check.")
 
 
 def lines(name):
@@ -220,6 +222,11 @@ class CommandTests(unittest.TestCase):
         self.assertTrue(codex.cumulative and not codex.live_usage)
         self.assertTrue(get_adapter("claude").live_usage)
         self.assertTrue(get_adapter("antigravity").live_usage)
+
+    def test_read_only_note(self):
+        self.assertEqual(get_adapter("antigravity").read_only_note, AGY_NOTE)
+        self.assertEqual(get_adapter("claude").read_only_note, "")
+        self.assertEqual(get_adapter("codex").read_only_note, "")
 
 
 if __name__ == "__main__":

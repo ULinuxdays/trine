@@ -4,6 +4,7 @@ import signal
 import time
 
 from . import team
+from .adapters import get_adapter
 from .config import TIERS, TOOLS, canonical_tool, fmt_tokens, load_config, parse_tokens
 from .context import is_runner
 from .runner import spawn_runner
@@ -93,7 +94,8 @@ class Jobs:
             ro = bool(read_only) if role == "worker" else True
             shown = self.store.messages(run_id, limit=BOARD_LINES) if board else None
             return dict(tool=tool, role=role, tier=chosen, read_only=ro, schema=schema,
-                        prompt=team.brief(run, role, task, cap, shown, read_only=ro))
+                        prompt=team.brief(run, role, task, cap, shown, read_only=ro,
+                                          tool_note=get_adapter(tool).read_only_note))
 
         job = self._launch(run_id, task, fields)
         if note:

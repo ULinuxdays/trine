@@ -106,6 +106,22 @@ class BriefTests(TrioTestCase):
         self.assertIn("Board so far:\n(empty)", text)
         self.assertNotIn("read-only", text)
 
+    READ_ONLY = ("This is a read-only job: do not change any files. "
+                 "Give your answer in your final message.")
+
+    def test_tool_note_follows_read_only_line(self):
+        text = brief(RUN, "checker", "t", 0, [], read_only=True, tool_note="NOTE LINE")
+        self.assertIn(self.READ_ONLY + "\nNOTE LINE\nDo not call trio's tools", text)
+
+    def test_tool_note_only_for_read_only(self):
+        text = brief(RUN, "worker", "t", 0, [], read_only=False, tool_note="NOTE LINE")
+        self.assertNotIn("NOTE LINE", text)
+
+    def test_no_tool_note_adds_no_line(self):
+        text = brief(RUN, "checker", "t", 0, [], read_only=True)
+        self.assertIn(self.READ_ONLY + "\nDo not call trio's tools", text)
+        self.assertEqual(text, brief(RUN, "checker", "t", 0, [], read_only=True, tool_note=""))
+
     def test_board_not_shown(self):
         text = brief(RUN, "worker", "t", 0, None)
         self.assertIn("Board so far:\n(not shown for this job)", text)
