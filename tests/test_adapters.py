@@ -1,5 +1,6 @@
 import json
 import unittest
+from pathlib import Path
 
 from helpers import FIXTURES
 from triolib.adapters import JobSpec, ParseState, get_adapter
@@ -259,6 +260,14 @@ class CommandTests(unittest.TestCase):
                 self.assertIn("\n-rf", cmd)
                 self.assertNotIn("-rf", cmd)
                 self.assertFalse([w for w in cmd for f in FORBIDDEN if f in w])
+
+    def test_no_source_file_holds_a_forbidden_string(self):
+        repo = Path(__file__).resolve().parent.parent
+        files = sorted((repo / "triolib").rglob("*.py")) + [repo / "trio"]
+        self.assertGreater(len(files), 10)
+        for path in files:
+            text = path.read_text()
+            self.assertEqual([f for f in FORBIDDEN if f in text], [], path)
 
     def test_flags(self):
         self.assertEqual(get_adapter("antigravity").name, "antigravity")

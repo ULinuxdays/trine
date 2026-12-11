@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from fake_env import isolate_fake_env
-from helpers import TrioTestCase
+from helpers import TrioTestCase, plant_decoys
 from lookalike import LookAlikes
 from triolib import __version__, cli
 from triolib.cli import main
@@ -139,6 +139,13 @@ class RunTests(CliTestCase):
 
         self.assertEqual(self.ok("stop", "r1"), "run r1 stopped\n")
         self.assertIn("· stopped ·", self.ok("status", "r1").splitlines()[0])
+
+    def test_run_from_a_folder_with_decoys(self):
+        plant_decoys(self.work)
+        keep = str(self.tmp / "keep")
+        out = self.ok("run", "--mode", "pair", "write hello", PYTHONPATH=keep)
+        self.assertTrue(out.splitlines()[-1].startswith("done · "), out)
+        self.assertEqual([c["pythonpath"] for c in self.calls()], [keep, keep])
 
     def test_progress_lines_come_before_the_final_line(self):
         out = self.ok("run", "--mode", "pair", "write hello")
@@ -370,7 +377,19 @@ class InspectTests(CliTestCase):
         self.assertEqual([r["id"] for r in replies], [1, 2, 3])
         self.assertTrue(all("result" in r for r in replies), replies)
 
+    def test_launcher_refuses_an_old_python(self):
+        script = ("import runpy, sys\n"
+                  "sys.version_info = (3, 10, 4, 'final', 0)\n"
+                  "sys.argv = sys.argv[1:]\n"
+                  "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        out = subprocess.run([sys.executable, "-c", script, str(TRIO), "--version"],
+                             cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                             timeout=TIMEOUT)
+        self.assertEqual((out.returncode, out.stdout, out.stderr),
+                         (1, "", "trio needs Python 3.11 or newer; this is 3.10.4\n"))
+
     def test_works_through_a_symlink_from_elsewhere(self):
+        plant_decoys(self.tmp)
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         (bin_dir / "trio").symlink_to(TRIO)

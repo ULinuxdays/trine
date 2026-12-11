@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from fake_env import isolate_fake_env
-from helpers import FAKES, FIXTURES, TrioTestCase
+from helpers import FAKES, FIXTURES, TrioTestCase, plant_decoys
 from triolib import paths, runner
 from triolib.runner import answer_without_notes, notes_from, pid_alive, run_job, spawn_runner
 from triolib.store import Store
@@ -35,6 +35,13 @@ def kill_quietly(pid):
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+def restore_env(key, value):
+    if value is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = value
 
 
 class RunnerTestCase(TrioTestCase):
@@ -557,12 +564,43 @@ class ProcessTests(RunnerTestCase):
         self.assertEqual(self.get(j)["pid"], pid)
         self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
 
-    def test_spawn_runner_from_another_directory(self):
+    def from_a_folder_with_decoys(self, pythonpath):
+        """Start a runner from a folder holding look-alike modules; return the tool's PYTHONPATH."""
+        plant_decoys(self.tmp)
+        saved = os.environ.get("PYTHONPATH")
+        self.addCleanup(restore_env, "PYTHONPATH", saved)
+        if pythonpath is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = pythonpath
         j = self.job()
         old = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, old)
         spawn_runner(j)
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] in ("done", "failed"), 5))
+        self.assertEqual((self.get(j)["status"], self.get(j)["error"]), ("done", ""))
+        [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+        return call["pythonpath"]
+
+    def test_spawn_runner_from_another_directory(self):
+        self.assertIsNone(self.from_a_folder_with_decoys(None))
+
+    def test_tool_keeps_the_persons_own_pythonpath(self):
+        keep = str(self.tmp / "keep")
+        self.assertEqual(self.from_a_folder_with_decoys(keep), keep)
+
+    def test_runner_is_started_with_safe_path(self):
+        started = []
+        real = subprocess.Popen
+
+        def popen(cmd, *args, **kw):
+            started.append(cmd)
+            return real(cmd, *args, **kw)
+        j = self.job()
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=popen):
+            spawn_runner(j)
+        self.assertEqual(started[0], [sys.executable, "-P", "-m", "triolib.runner", j])
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
 
     def test_spawn_runner_for_a_job_that_does_not_exist(self):

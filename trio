@@ -3,6 +3,11 @@
 import os
 import sys
 
+if sys.version_info < (3, 11):
+    version = "%d.%d.%d" % tuple(sys.version_info[:3])
+    sys.stderr.write("trio needs Python 3.11 or newer; this is %s\n" % version)
+    sys.exit(1)
+
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 from triolib.cli import main  # noqa: E402

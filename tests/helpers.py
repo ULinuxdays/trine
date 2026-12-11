@@ -12,6 +12,13 @@ _ENV_KEYS = ("TRIO_HOME", "TRIO_CONFIG", "FAKE_LOG",
              "TRIO_DEPTH", "TRIO_RUN", "TRIO_JOB", "TRIO_CALLER")
 
 
+def plant_decoys(folder):
+    """Modules in `folder` that break anything importing them from there."""
+    (folder / "string.py").write_text("raise ImportError('decoy string.py imported')\n")
+    (folder / "triolib").mkdir()
+    (folder / "triolib" / "__init__.py").write_text("raise ImportError('decoy triolib imported')\n")
+
+
 class TrioTestCase(unittest.TestCase):
     def setUp(self):
         self._saved_env = {k: os.environ.get(k) for k in _ENV_KEYS}

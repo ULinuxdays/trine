@@ -66,11 +66,16 @@ def pid_alive(pid: int) -> bool:
     return stat.rsplit(")", 1)[-1].split()[0] not in ("Z", "X")
 
 
+OWN_PYTHONPATH = "TRIO_OWN_PYTHONPATH"   # the person's PYTHONPATH (JSON; null when unset)
+
+
 def spawn_runner(job_id: str) -> int:
     env = dict(os.environ)
     package_parent = str(Path(__file__).resolve().parent.parent)
+    env[OWN_PYTHONPATH] = json.dumps(env.get("PYTHONPATH"))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (package_parent, env.get("PYTHONPATH")) if p)
-    proc = subprocess.Popen([sys.executable, "-m", "triolib.runner", str(job_id)],
+    # -P: never import from the folder the runner is started in, which a worker may write to.
+    proc = subprocess.Popen([sys.executable, "-P", "-m", "triolib.runner", str(job_id)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True, env=env)
     threading.Thread(target=proc.wait, daemon=True).start()   # reap: no zombie in the caller
@@ -137,8 +142,8 @@ class _Job:
             schema_file.write_text(json.dumps(spec.schema))
             spec.schema_file = str(schema_file)
 
-        self.env = dict(os.environ, TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
-                        TRIO_DEPTH=str(int(os.environ.get("TRIO_DEPTH") or 0) + 1))
+        self.env = tool_environment(os.environ, TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
+                                    TRIO_DEPTH=str(int(os.environ.get("TRIO_DEPTH") or 0) + 1))
         self.err_file = paths.err_path(self.id)
         try:
             stopped = self.turn(spec, "wb")
@@ -296,6 +301,18 @@ class _Job:
             self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes)
         self.store.update_job(self.id, **fields)
         return status
+
+
+def tool_environment(environ, **extra) -> dict:
+    """The tool's environment: the person's own, without the module path trio added for itself."""
+    env = dict(environ, **extra)
+    if OWN_PYTHONPATH in env:
+        own = json.loads(env.pop(OWN_PYTHONPATH))
+        if own is None:
+            env.pop("PYTHONPATH", None)
+        else:
+            env["PYTHONPATH"] = own
+    return env
 
 
 def stop_tool(proc: subprocess.Popen) -> None:
