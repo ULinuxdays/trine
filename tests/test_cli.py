@@ -258,6 +258,85 @@ class RunTests(CliTestCase):
         self.assertEqual(self.store().list_runs(), [])
 
 
+def answer(match, text=None, structured=None):
+    entry = {"match": match}
+    if text is not None:
+        entry["text"] = text
+    if structured is not None:
+        entry["structured"] = structured
+    return entry
+
+
+class FlowTests(CliTestCase):
+    """Each flow end to end through the command, with the real Jobs, runner and fakes."""
+
+    def run_flow(self, mode, replies):
+        os.environ["FAKE_REPLIES"] = json.dumps(replies)
+        out = self.trio("run", "--mode", mode, "build the thing")
+        jobs = [(j["id"], j["tool"], j["role"], j["status"]) for j in self.store().list_jobs("r1")]
+        return out, jobs
+
+    def assert_done(self, out, summary):
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.stderr, "")
+        lines = out.stdout.splitlines()
+        self.assertEqual(lines[-2], summary)
+        self.assertRegex(lines[-1], r"^done · used \d+k? of 300k \(")
+        self.assertNotIn("estimated", lines[-1])   # replies to Codex are metered, not guessed
+
+    def test_lead(self):
+        plan = {"tasks": [{"tool": "codex", "task": "part A"},
+                          {"tool": "antigravity", "task": "part B"}], "notes": ""}
+        out, jobs = self.run_flow("lead", [
+            answer("fixed A", structured={"done": True, "summary": "all built",
+                                          "followups": [], "new_tasks": []}),
+            answer("fix A", text="fixed A"),
+            answer("Your workers have finished", structured={
+                "done": False, "summary": "nearly", "followups": [{"job": "j2", "message": "fix A"}],
+                "new_tasks": []}),
+            answer("Plan this task", structured=plan)])
+        self.assertEqual(jobs, [("j1", "claude", "manager", "done"),
+                                ("j2", "codex", "worker", "done"),
+                                ("j3", "antigravity", "worker", "done"),
+                                ("j4", "claude", "manager", "done"),
+                                ("j5", "codex", "worker", "done"),
+                                ("j6", "claude", "manager", "done")])
+        self.assert_done(out, "all built")
+        self.assertIn("j4 review: 1 follow-ups, 0 new tasks", out.stdout.splitlines())
+
+    def test_council(self):
+        out, jobs = self.run_flow("council", [
+            answer("Three agents answered", text="the merged answer"),
+            answer("Here are the other two answers", text="revised answer")])
+        self.assertEqual(jobs, [("j1", "claude", "worker", "done"),
+                                ("j2", "codex", "worker", "done"),
+                                ("j3", "antigravity", "worker", "done"),
+                                ("j4", "claude", "worker", "done"),
+                                ("j5", "codex", "worker", "done"),
+                                ("j6", "antigravity", "worker", "done"),
+                                ("j7", "claude", "manager", "done")])
+        self.assert_done(out, "the merged answer")
+        self.assertEqual(self.store().get_run("r1")["status"], "done")
+
+    def test_relay(self):
+        bad = {"ok": False, "issues": ["missing test"]}
+        out, jobs = self.run_flow("relay", [
+            answer("check it again", structured={"ok": True, "issues": []}),
+            answer("Check this work", structured=bad),
+            answer("A checker found these issues", text="built it, with the test"),
+            answer("Write a plan", text="the plan"),
+            answer("Carry out this plan", text="built it")])
+        self.assertEqual(jobs, [("j1", "claude", "manager", "done"),
+                                ("j2", "antigravity", "worker", "done"),
+                                ("j3", "codex", "checker", "done"),
+                                ("j4", "antigravity", "worker", "done"),
+                                ("j5", "codex", "checker", "done")])
+        self.assert_done(out, "built it, with the test")
+        lines = out.stdout.splitlines()
+        self.assertIn("j3 verdict: 1 issue(s): missing test", lines)
+        self.assertIn("j5 verdict: ok", lines)
+
+
 class InterruptTests(CliTestCase):
     def interrupt(self, *signals):
         proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
@@ -357,7 +436,7 @@ class InterruptTests(CliTestCase):
 class ClosedPipeTests(CliTestCase):
     def test_run_into_a_closed_pipe_stops_quietly(self):
         proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
-                                cwd=self.work, env=self.env(FAKE_DELAY="5"),
+                                cwd=self.work, env=self.env(FAKE_DELAY="1"),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
         self.addCleanup(_kill, proc)

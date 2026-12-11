@@ -1,8 +1,9 @@
 import json
 import os
+import re
 import subprocess
 
-from fake_env import isolate_fake_env
+from fake_env import FAKE_ENV, isolate_fake_env
 from helpers import FAKES, FIXTURES, TrioTestCase
 from triolib.adapters import JobSpec, ParseState, get_adapter
 from triolib.usage import Usage
@@ -41,6 +42,24 @@ class FakeToolTests(TrioTestCase):
                 self.assertEqual(s.session_id, f"fake-{tool}-1")
                 self.assertTrue(s.finished)
                 self.assertIsNone(s.error)
+
+    def test_codex_resume_reports_the_running_total(self):
+        first = self.parse("codex", self.call("codex", "one").stdout)
+        other = self.parse("codex", self.call("codex", "two").stdout)
+        self.assertNotEqual(first.session_id, other.session_id)
+        spec = JobSpec(prompt="again", tier="low", read_only=False, session_id=first.session_id)
+        cmd = get_adapter("codex").command(str(FAKES / "codex"), spec)
+        out = subprocess.run(cmd, env=dict(os.environ), cwd=self.tmp, capture_output=True,
+                             text=True, timeout=10)
+        resumed = self.parse("codex", out.stdout)
+        self.assertEqual((resumed.session_id, resumed.usage),
+                         (first.session_id, Usage(200, 0, 20)))
+        self.assertEqual(other.usage, Usage(100, 0, 10))
+
+    def test_every_knob_is_cleared_between_tests(self):
+        source = (FAKES / "fake_tool.py").read_text()
+        knobs = set(re.findall(r"FAKE_[A-Z_]+", source)) - {"FAKE_LOG"}
+        self.assertEqual(set(FAKE_ENV), knobs)
 
     def test_matching_reply_with_structured_output(self):
         replies = json.dumps([

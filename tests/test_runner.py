@@ -333,11 +333,12 @@ class RunJobTests(RunnerTestCase):
                                       len("a fairly long answer") // 4, True))
 
     def test_runner_error_marks_job_failed_and_stops_tool(self):
-        os.environ["FAKE_DELAY"] = "0.3"
+        os.environ["FAKE_DELAY"] = "1"   # the fake would go on for two more lines, 2 s
         j = self.job()
         with mock.patch("triolib.adapters.claude.ClaudeAdapter.handle",
                         side_effect=RuntimeError("boom")):
             self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.fakes_alive(), [])   # at once: stopped, not left to finish
         job = self.get(j)
         self.assertEqual((job["status"], job["error"]), ("failed", "runner error: boom"))
 

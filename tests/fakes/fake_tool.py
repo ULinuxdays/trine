@@ -4,7 +4,9 @@ Run as `fake_tool.py <tool> <args...>`. Driven entirely by the environment:
 FAKE_FIXTURE replays a recorded file; otherwise a reply is synthesized from
 FAKE_REPLIES in the tool's own event shapes. FAKE_DELAY, FAKE_EXIT,
 FAKE_STDERR and FAKE_MCP_LIST tune the call; management commands (mcp, auth,
-login, usage, --version) honour FAKE_EXIT and FAKE_STDERR too. FAKE_GRANDCHILD=<seconds> first
+login, usage, --version) honour FAKE_EXIT and FAKE_STDERR too. Codex gives each new
+`exec` its own session and reports a session's running total on `exec resume`, as the real
+one does (kept in a file beside FAKE_LOG). FAKE_GRANDCHILD=<seconds> first
 starts a detached child (own session) that inherits stdout and sleeps that long;
 FAKE_STUBBORN_CHILD=<seconds> starts a child in the tool's own process group that ignores
 SIGTERM and sleeps that long; FAKE_LINGER=<seconds> sleeps after the last line before
@@ -14,6 +16,7 @@ denied_actions, exit 0, the headless notice on stderr) and answer normally on a 
 --conversation; FAKE_DENY=always:<action> refuses every call. A refused call exits 0 whatever
 FAKE_EXIT says (FAKE_STDERR is still written), so FAKE_EXIT reaches only the calls that answer.
 """
+import fcntl
 import json
 import os
 import subprocess
@@ -67,17 +70,42 @@ def claude_events(reply, sid):
     ]
 
 
-def codex_events(reply, sid):
-    # codex has no separate structured field: the final message is the JSON
+def codex_events(reply, sid, total=None):
+    # codex has no separate structured field: the final message is the JSON; its usage is
+    # the session's running total (`total`), as the real one reports on `exec resume`
+    fresh, output = total or (reply["fresh"], reply["output"])
     return [
         {"type": "thread.started", "thread_id": sid},
         {"type": "turn.started"},
         {"type": "item.completed",
          "item": {"id": "item_0", "type": "agent_message", "text": reply["text"]}},
         {"type": "turn.completed",
-         "usage": {"input_tokens": reply["fresh"], "cached_input_tokens": 0,
-                   "output_tokens": reply["output"]}},
+         "usage": {"input_tokens": fresh, "cached_input_tokens": 0, "output_tokens": output}},
     ]
+
+
+def codex_session(args, reply):
+    """(session id, running total) for this call, kept in a file beside FAKE_LOG.
+
+    A new `exec` gets a session of its own; `exec resume <id>` adds to that session's total.
+    """
+    log = os.environ.get("FAKE_LOG")
+    if not log:
+        return "fake-codex-1", None
+    with open(log + ".codex-sessions", "a+") as f:   # jobs may run side by side: lock it
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        sessions = json.loads(f.read() or "{}")
+        if args[:2] == ["exec", "resume"] and len(args) > 2:
+            sid = args[2]
+        else:
+            sid = f"fake-codex-{len(sessions) + 1}"
+        fresh, output = sessions.get(sid, (0, 0))
+        sessions[sid] = (fresh + reply["fresh"], output + reply["output"])
+        f.seek(0)
+        f.truncate()
+        f.write(json.dumps(sessions))
+    return sid, sessions[sid]
 
 
 def antigravity_events(reply, sid):
@@ -141,6 +169,9 @@ def main(tool, args):
                          "that headless mode cannot prompt for, so it was auto-denied. "
                          "Alternatively, re-run with --dangerously-skip-permissions.\n")
         sys.stderr.flush()
+    elif tool == "codex":
+        reply = pick_reply(prompt_of(tool, args))
+        lines = [json.dumps(e) for e in codex_events(reply, *codex_session(args, reply))]
     else:
         reply = pick_reply(prompt_of(tool, args))
         lines = [json.dumps(e) for e in EVENTS[tool](reply, f"fake-{tool}-1")]
