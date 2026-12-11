@@ -287,6 +287,73 @@ class WorkerTests(McpTestCase):
         self.assertEqual(out["messages"][0]["body"], "hi")
         self.assertIn("r1: used", self.ok("status", {}, jobs=worker, ctx=ctx))
 
+    def test_worker_cannot_start_teams_or_reply(self):
+        self.run_and_job()
+        self.store.update_job("j1", status="done", session_id="s1")
+        ctx = {"depth": 1, "run": "r1", "job": "j1", "caller": "claude"}
+        worker = self.make(depth=1)
+        self.assertEqual(self.refused("team_start", {"mode": "lead"}, jobs=worker, ctx=ctx),
+                         WORKER_REFUSAL)
+        self.assertEqual(self.refused("reply", {"job": "j1", "message": "m"}, jobs=worker,
+                                      ctx=ctx), WORKER_REFUSAL)
+
+
+class WorkerConfinementTests(McpTestCase):
+    """A worker's server may touch only the worker's own run."""
+    OTHER = "this agent is a trio worker in run r1; it cannot use run r2"
+
+    def setUp(self):
+        super().setUp()
+        self.run_and_job()                     # r1, j1 (the worker's own job)
+        self.ok("team_start", {"mode": "pair"})
+        self.ok("delegate", {"run": "r2", "tool": "codex", "task": "other"})   # j2 in r2
+        self.store.post("r2", "user", "r2 note")
+        self.worker = self.make(depth=1)
+        self.ctx1 = {"depth": 1, "run": "r1", "job": "j1", "caller": "claude"}
+
+    def as_worker(self, name, args, ctx=None):
+        return self.call(name, args, jobs=self.worker, ctx=ctx or self.ctx1)
+
+    def test_other_run_is_refused(self):
+        for name, args in [("board_post", {"run": "r2", "body": "planted"}),
+                           ("board_read", {"run": "r2"}),
+                           ("status", {"run": "r2"}),
+                           ("wait", {"jobs": ["j1", "j2"], "seconds": 0})]:
+            self.assertEqual(self.as_worker(name, args), (True, self.OTHER), name)
+        self.assertEqual([m["body"] for m in self.store.messages("r2")], ["r2 note"])
+
+    def test_cancel_is_refused(self):
+        for job in ("j1", "j2"):
+            self.assertEqual(self.as_worker("cancel", {"job": job}), (
+                True, "this agent is a trio worker (depth 1); workers cannot cancel jobs"))
+            self.assertEqual(self.store.get_job(job)["status"], "queued")
+
+    def test_own_run_still_works(self):
+        for run in ({"run": "r1"}, {}):
+            self.assertFalse(self.as_worker("board_post", dict(run, body="ok"))[0])
+            self.assertFalse(self.as_worker("board_read", run)[0])
+            self.assertFalse(self.as_worker("status", run)[0])
+        self.store.update_job("j1", status="done")
+        self.assertFalse(self.as_worker("wait", {"jobs": ["j1"], "seconds": 0})[0])
+
+    def test_unknown_own_run_is_refused(self):
+        ctx = dict(self.ctx1, run=None)
+        for name, args in [("board_post", {"run": "r1", "body": "x"}), ("board_read", {}),
+                           ("status", {}), ("wait", {"jobs": ["j1"], "seconds": 0}),
+                           ("cancel", {"job": "j1"})]:
+            self.assertEqual(self.as_worker(name, args, ctx=ctx),
+                             (True, "this agent is a trio worker but its run is unknown"), name)
+
+    def test_depth_zero_is_not_confined(self):
+        ctx = dict(self.ctx, run="r1")
+        for name, args in [("board_post", {"run": "r2", "body": "fine"}),
+                           ("board_read", {"run": "r2"}), ("status", {"run": "r2"}),
+                           ("wait", {"jobs": ["j1", "j2"], "seconds": 0}),
+                           ("cancel", {"job": "j2"})]:
+            is_error, text = self.call(name, args, ctx=ctx)
+            self.assertFalse(is_error, (name, text))
+        self.assertEqual(self.store.get_job("j2")["status"], "cancelled")
+
 
 class BoardTests(McpTestCase):
     def test_post_and_read(self):

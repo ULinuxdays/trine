@@ -50,6 +50,7 @@ def _tool(name, description, required=(), **properties):
 
 
 _RUN_OPT = "Run id such as r1; defaults to the run this agent is working in."
+_OWN_RUN = " A trio worker can use only its own run."
 
 TOOLS = [
     _tool("team_start",
@@ -76,8 +77,8 @@ TOOLS = [
                 "description": "Effort tier; lowered to the run's limit for the role."},
           read_only={"type": "boolean",
                      "description": "True to forbid a worker from changing files."}),
-    _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages.",
-          ["jobs"],
+    _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages."
+          + _OWN_RUN, ["jobs"],
           jobs={"type": "array", "items": {"type": "string", "minLength": 1},
                 "minItems": 1, "maxItems": MAX_WAIT_JOBS,
                 "description": "Job ids to wait for, such as [\"j1\", \"j2\"]."},
@@ -86,17 +87,17 @@ TOOLS = [
           ["job", "message"],
           job=_name("Job id such as j1 whose session to continue."),
           message=_text("The follow-up, such as fixes to make or questions to answer.")),
-    _tool("board_post", "Post a short message on the run's shared board.", ["body"],
+    _tool("board_post", "Post a short message on the run's shared board." + _OWN_RUN, ["body"],
           body=_text("The message, at most 4000 characters.", maxLength=BOARD_LIMIT),
           run=_name(_RUN_OPT),
           to=_text("Who the message is for, such as codex; omit for everyone.")),
-    _tool("board_read", "Read the run's shared board, oldest message first.",
+    _tool("board_read", "Read the run's shared board, oldest message first." + _OWN_RUN,
           run=_name(_RUN_OPT),
           since=_number("Only messages with an id above this number.")),
     _tool("status", "Show runs, their jobs and token usage; the newest five runs if no run "
-                    "is given or known.",
+                    "is given or known." + _OWN_RUN,
           run=_name(_RUN_OPT)),
-    _tool("cancel", "Cancel a job that is queued or running.", ["job"],
+    _tool("cancel", "Cancel a job that is queued or running; trio workers cannot.", ["job"],
           job=_name("Job id such as j1.")),
 ]
 _SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
@@ -178,7 +179,20 @@ def _job_summary(job: dict) -> dict:
     return out
 
 
+def _confine(ctx, run_id=None) -> None:
+    """Inside a worker, refuse anything outside the worker's own run (a worker may have
+    read hostile content). Outside a worker, allow everything."""
+    if ctx["depth"] < 1:
+        return
+    own = ctx.get("run")
+    if not own:
+        raise TrioError("this agent is a trio worker but its run is unknown")
+    if run_id is not None and run_id != own:
+        raise TrioError(f"this agent is a trio worker in run {own}; it cannot use run {run_id}")
+
+
 def _run_for(jobs, ctx, args) -> str:
+    _confine(ctx, args.get("run"))
     run_id = args.get("run") or ctx.get("run")
     if not run_id:
         raise ArgError("a run is needed: pass 'run', such as r1")
@@ -207,6 +221,11 @@ def delegate(jobs, ctx, a):
 
 
 def wait(jobs, ctx, a):
+    _confine(ctx)
+    for job_id in a["jobs"]:
+        job = jobs.store.get_job(job_id)
+        if job is not None:   # an unknown id is reported by Jobs.wait
+            _confine(ctx, job["run_id"])
     limit = jobs.config["wait_seconds"]
     done = jobs.wait(a["jobs"], timeout=min(a.get("seconds", limit), limit))
     entries = []
@@ -244,12 +263,17 @@ def board_read(jobs, ctx, a):
 
 
 def status(jobs, ctx, a):
+    _confine(ctx, a.get("run"))
     data = jobs.status(a.get("run") or ctx.get("run"))
     lines = [f"{r['id']}: {usage_line(r)}" for r in data["runs"]]
     return "\n".join([_compact(data), *lines])
 
 
 def cancel(jobs, ctx, a):
+    _confine(ctx)
+    if ctx["depth"] >= 1:
+        raise TrioError(f"this agent is a trio worker (depth {ctx['depth']}); "
+                        "workers cannot cancel jobs")
     job = jobs.cancel(a["job"])
     return _compact({"job": job["id"], "status": job["status"]})
 
