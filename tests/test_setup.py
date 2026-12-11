@@ -475,3 +475,13 @@ class ReadmeTests(SetupTestCase):
         for word in ("./trio setup", "trio doctor", "trio setup --remove", "trio run",
                      "trio status", "trio log", "trio stop", "trio cap"):
             self.assertIn(word, text)
+
+    def test_readme_names_the_antigravity_limit(self):
+        text = (REPO / "README.md").read_text()
+        limits = " ".join(text.split("## Known limits")[1].split("##")[0].split())
+        self.assertIn(
+            "- Antigravity cannot run commands in a read-only job (a checker, a council answer): "
+            "it refuses what nobody is there to approve. trio tells the worker so, and if a call "
+            "is refused anyway it asks once more for an answer. To allow a command, add a rule "
+            "to Antigravity's own settings, for example `command(pytest)` under "
+            "`permissions.allow`.", limits)

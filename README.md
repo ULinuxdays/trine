@@ -70,6 +70,10 @@ The ceiling counts fresh input plus output tokens. Edit the levels in the config
 - All workers share the working folder. trio asks the manager to give them separate
   files, but does not enforce it.
 - A job over its budget is stopped only as promptly as its tool reports usage.
+- Antigravity cannot run commands in a read-only job (a checker, a council answer): it
+  refuses what nobody is there to approve. trio tells the worker so, and if a call is
+  refused anyway it asks once more for an answer. To allow a command, add a rule to
+  Antigravity's own settings, for example `command(pytest)` under `permissions.allow`.
 
 ## Uninstall
 
