@@ -8,7 +8,8 @@ login, usage, --version) honour FAKE_EXIT and FAKE_STDERR too. FAKE_GRANDCHILD=<
 starts a detached child (own session) that inherits stdout and sleeps that long. Every call is logged to FAKE_LOG.
 FAKE_DENY=<action> makes antigravity's first call play a refused tool call (an empty answer with
 denied_actions, exit 0, the headless notice on stderr) and answer normally on a call that carries
---conversation; FAKE_DENY=always:<action> refuses every call.
+--conversation; FAKE_DENY=always:<action> refuses every call. A refused call exits 0 whatever
+FAKE_EXIT says (FAKE_STDERR is still written), so FAKE_EXIT reaches only the calls that answer.
 """
 import json
 import os
@@ -151,7 +152,7 @@ def main(tool, args):
             time.sleep(delay)
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
-    return int(os.environ.get("FAKE_EXIT") or 0)
+    return 0 if action and not fixture else int(os.environ.get("FAKE_EXIT") or 0)
 
 
 if __name__ == "__main__":

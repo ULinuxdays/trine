@@ -105,6 +105,11 @@ class FakeToolTests(TrioTestCase):
         self.assert_refused(self.agy(FAKE_DENY="command"))
         self.assert_answered(self.agy("--conversation", "fake-antigravity-1", FAKE_DENY="command"))
 
+    def test_refused_turn_exits_zero_whatever_fake_exit_says(self):
+        self.assert_refused(self.agy(FAKE_DENY="command", FAKE_EXIT="3"))
+        out = self.agy("--conversation", "x", FAKE_DENY="command", FAKE_EXIT="3")
+        self.assertEqual(out.returncode, 3)
+
     def test_refused_always(self):
         self.assert_refused(self.agy(FAKE_DENY="always:mcp"), "mcp")
         self.assert_refused(self.agy("--conversation", "x", FAKE_DENY="always:mcp"), "mcp")

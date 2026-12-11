@@ -382,6 +382,27 @@ class RefusalTests(RunnerTestCase):
         self.assertEqual(len(self.calls()), 2)
         self.assertEqual(self.store.messages(self.run_row["id"]), [])
 
+    def assert_refused_then_no_answer(self, j):
+        self.assertEqual(run_job(j), "failed")
+        error = self.get(j)["error"]
+        self.assertEqual(error, REFUSED)
+        self.assertNotIn("dangerously", error)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("dangerously", paths.err_path(j).read_text())   # the first turn's notice
+
+    def test_extra_turn_answers_empty(self):
+        self.deny("command")
+        self.replies({"match": "was refused", "text": ""})   # no answer, no denied_actions
+        self.assert_refused_then_no_answer(self.job(tool="antigravity"))
+
+    def test_extra_turn_exits_non_zero(self):
+        self.deny("command")
+        self.replies({"match": "was refused", "text": ""})
+        os.environ.update(FAKE_EXIT="3", FAKE_STDERR="second turn broke")
+        j = self.job(tool="antigravity")
+        self.assert_refused_then_no_answer(j)
+        self.assertIn("second turn broke", paths.err_path(j).read_text())
+
     def test_refused_without_session_fails_at_once(self):
         lines = (FIXTURES / "agy-refused.jsonl").read_text().splitlines()
         lines[0] = json.dumps({"event": "init", "init": {}})

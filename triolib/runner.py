@@ -114,6 +114,7 @@ class _Job:
         self.state = ParseState()
         self.usage = Usage()
         self.before = Usage()   # what the job's earlier turn reported, if it had one
+        self.refusal = ""   # the actions refused on the first turn, once the job asked again
         self.base = Usage()   # what a resumed cumulative session had already counted
         if self.adapter.cumulative and job["parent"]:
             parent = store.get_job(job["parent"])
@@ -189,6 +190,7 @@ class _Job:
         with open(paths.log_path(self.id), "a") as log:
             log.write(f"trio: tool call refused ({actions}); asking once more for an answer\n")
         session_id = self.state.session_id
+        self.refusal = actions
         self.before = self.total()
         self.state = ParseState(session_id=session_id)
         return self.turn(replace(spec, session_id=session_id,
@@ -265,10 +267,10 @@ class _Job:
     def outcome(self, returncode: int, err_file: Path) -> "tuple[str, str]":
         if returncode == 0 and not self.state.error and self.state.text.strip():
             return "done", ""
-        if self.state.denied and not self.state.text.strip():
-            return "failed", (f"{self.tool} was refused permission for "
-                              f"{', '.join(self.state.denied)} and gave no answer "
-                              "(a headless job cannot approve it)")
+        refused = self.refusal or ", ".join(self.state.denied)
+        if refused and not self.state.text.strip():   # never the tool's stderr: it suggests a bypass
+            return "failed", (f"{self.tool} was refused permission for {refused} and gave no "
+                              "answer (a headless job cannot approve it)")
         stderr = err_file.read_text(errors="replace").strip()
         if self.state.error:
             return "failed", self.state.error
