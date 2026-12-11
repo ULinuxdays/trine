@@ -228,7 +228,11 @@ def load_config(path: Path | None = None) -> dict:
         raise ConfigError(f"{path}: {key}: {msg}")
 
     user = {}
-    if path.exists():
+    try:
+        present = path.exists()
+    except OSError as e:
+        raise ConfigError(f"{path}: cannot read ({e.strerror or e})") from None
+    if present:
         try:
             user = tomllib.loads(path.read_bytes().decode("utf-8"))
         except UnicodeDecodeError:

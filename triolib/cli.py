@@ -2,6 +2,7 @@
 import argparse
 import functools
 import os
+import re
 import signal
 import sys
 from pathlib import Path
@@ -221,7 +222,7 @@ def _usage_line(label: str, entry: dict) -> str:
 
 def cmd_usage(jobs: Jobs, args) -> int:
     bad = TrioError("--days must be a whole number of days, 1 or more")
-    if not (args.days.isascii() and args.days.isdigit()) or int(args.days) < 1:
+    if not re.fullmatch(r"[0-9]{1,6}", args.days) or int(args.days) < 1:
         raise bad
     days = int(args.days)
     try:
@@ -271,15 +272,18 @@ def cmd_doctor(args) -> int:
 # -- parsing
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser(help_names: bool = False) -> argparse.ArgumentParser:
+    """`help_names`: read the config so the help names its modes and levels."""
     p = argparse.ArgumentParser(prog="trio", description="Hand work between claude, codex "
                                 "and antigravity under a spend dial.")
     p.add_argument("--version", action="version", version=f"trio {__version__}")
     sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    try:
-        config = load_config()
-    except ConfigError:   # the help must still print; a command that needs the config reports it
-        config = DEFAULTS
+    config = DEFAULTS
+    if help_names:
+        try:
+            config = load_config()
+        except (ConfigError, OSError):   # the help must still print, with the built-in names
+            pass
     modes, levels = ", ".join(config["modes"]), ", ".join(config["spend"])
 
     run = sub.add_parser("run", help="run a team on a task until it is done")
@@ -325,7 +329,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: "list[str] | None" = None) -> int:
     try:
-        args = _parser().parse_args(argv)
+        asked = sys.argv[1:] if argv is None else argv
+        args = _parser(help_names=any(a in ("-h", "--help") for a in asked)).parse_args(argv)
     except SystemExit as e:   # usage errors and --help/--version
         return e.code if isinstance(e.code, int) else EXIT_ERROR
     try:

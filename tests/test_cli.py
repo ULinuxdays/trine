@@ -869,6 +869,21 @@ class UsageCommandTests(CliTestCase):
             self.assertEqual(self.fails("usage", "--days", bad),
                              "trio: --days must be a whole number of days, 1 or more\n", bad)
 
+    def test_days_in_the_wrong_shape_are_refused_in_one_line(self):
+        for bad in ("9" * 5000, "1234567", "\u0663", "+3", " 3", "3 ", "-1", "1_0", "0000"):
+            self.assertEqual(self.fails("usage", "--days", bad),
+                             "trio: --days must be a whole number of days, 1 or more\n",
+                             bad[:20])
+
+    def test_jobs_without_usage_yet_count_as_jobs_of_zero(self):
+        for status in ("queued", "running"):
+            job = self.store_.create_job(run_id=self.run_id, tool="codex", role="worker",
+                                         tier="low", status=status)
+            self.store_.conn.execute("UPDATE jobs SET created = ? WHERE n = ?",
+                                     (self.at(0), int(job["id"][1:])))
+        self.assertEqual(self.usage(), f"{self.day(0)}  0  codex 0  2 jobs\n"
+                         "total       0  codex 0  2 jobs\n")
+
     def test_unusable_state_folder(self):
         state = self.tmp / "state-file"
         state.write_text("not a folder")
@@ -911,6 +926,60 @@ class HelpNamesTheChoicesTests(CliTestCase):
         self.assertEqual((out.returncode, out.stderr), (0, ""))
         self.assertIn("team mode: lead, council, relay, pair (default lead)", out.stdout)
         self.assertIn("spend level: low, medium, high, max (default low)", out.stdout)
+
+    def not_utf8_config(self):
+        self.config_file.write_bytes(b"\xff\xfe not utf-8")
+
+    def unreadable_config(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        folder = self.tmp / "locked"
+        folder.mkdir()
+        (folder / "config.toml").write_text("")
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        os.environ["TRIO_CONFIG"] = str(folder / "config.toml")
+
+    def check_help_survives(self):
+        for args in (("--help",), ("run", "--help")):
+            out = self.trio(*args)
+            self.assertEqual((out.returncode, out.stderr), (0, ""), args)
+        self.assertIn("team mode: lead, council, relay, pair (default lead)",
+                      self.trio("run", "--help").stdout)
+
+    def test_a_config_that_is_not_utf8_still_prints_the_help(self):
+        self.not_utf8_config()
+        self.check_help_survives()
+
+    def test_an_unreadable_config_still_prints_the_help(self):
+        self.unreadable_config()
+        self.check_help_survives()
+
+    def test_an_unreadable_config_is_one_line_for_commands(self):
+        self.unreadable_config()
+        err = self.fails("status")
+        self.assertRegex(err, "^trio: .*config.toml.*\n$")
+        self.assertEqual(err.count("\n"), 1)
+
+    def test_mcp_starts_with_an_unreadable_config(self):
+        self.unreadable_config()
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                              "params": {"protocolVersion": "2025-03-26"}})
+        out = self.trio("mcp", stdin=request + "\n")
+        # the server reports an unusable config once, as it always has, and keeps serving
+        self.assertRegex(out.stderr, "^trio mcp: [^\n]*config.toml: cannot read[^\n]*\n$")
+        self.assertEqual(json.loads(out.stdout.splitlines()[0])["id"], 1)
+
+    def test_the_parser_reads_no_config_unless_help_is_asked(self):
+        with mock.patch.object(cli, "load_config", side_effect=AssertionError("read")):
+            cli._parser()
+            with self.assertRaises(AssertionError):
+                cli._parser(help_names=True)
+
+    def test_a_config_error_comes_from_the_command_once(self):
+        self.config_file.write_text("this is [not toml")
+        err = self.fails("usage")
+        self.assertEqual(err.count("not valid TOML"), 1, err)
 
     def test_a_broken_config_is_still_reported_by_commands(self):
         self.config_file.write_text("this is [not toml")
