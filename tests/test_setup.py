@@ -8,7 +8,7 @@ from helpers import FAKES, TrioTestCase
 from triolib import mcp_server, setup as setup_mod
 from triolib.config import DEFAULT_CONFIG_TOML, DEFAULTS, fmt_tokens
 from triolib.runner import NOTES_MARKER
-from triolib.setup import PYTHON, doctor, register_commands, setup, skill_dirs, \
+from triolib.setup import doctor, register_commands, setup, skill_dirs, \
     unregister_commands
 from triolib.team import RECIPES
 
@@ -74,15 +74,14 @@ class CommandTests(SetupTestCase):
 
     def test_register_commands(self):
         t = "/x/trio/trio"
-        self.assertEqual(PYTHON, "/usr/bin/python3")
         self.assertEqual(register_commands(Path("/x/trio"), self.CONFIG), [
             ["/b/claude", "mcp", "add-json", "--scope", "user", "trio",
-             json.dumps({"type": "stdio", "command": PYTHON, "args": [t, "mcp"],
+             json.dumps({"type": "stdio", "command": t, "args": ["mcp"],
                          "env": {"TRIO_CALLER": "claude"}})],
             ["/b/codex", "mcp", "add", "trio", "--env", "TRIO_CALLER=codex", "--",
-             PYTHON, t, "mcp"],
+             t, "mcp"],
             ["/b/agy", "mcp", "add", "--env", "TRIO_CALLER=antigravity", "trio",
-             PYTHON, t, "mcp"],
+             t, "mcp"],
         ])
 
     def test_unregister_commands(self):
@@ -579,9 +578,10 @@ class DesignDocTests(SetupTestCase):
                 "- Ceiling: `--cap 1` stops the first job over its cap with a clear message. From "
                 "inside a tool, `trio cap <run> 100000` lets the manager go on; a `trio run` is "
                 "started again with a higher `--cap`.",
-                "- **Module path:** the runner is started with `-P`, and trio's own processes ignore "
-                "`PYTHONPATH`, so nothing in the working folder can be imported by trio. The "
-                "tools still get the person's own `PYTHONPATH`.",
+                "- **Module path:** trio's command and MCP server run in Python's isolated mode "
+                "(`-I`), and the runner runs with `-P` and only trio's own folder on its path, "
+                "so nothing in the working folder or in `PYTHONPATH` can be imported by trio. "
+                "The tools still get the person's own `PYTHONPATH`.",
                 "A `trio run` that stops at its ceiling cannot be continued",
                 "stays `active` in `trio status` after the agent is done"):
             self.assertIn(line, flat)

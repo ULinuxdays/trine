@@ -699,6 +699,13 @@ class ProcessTests(RunnerTestCase):
         value = os.pathsep + str(self.tmp / "keep")
         self.assertEqual(self.from_a_folder_with_decoys(value), value)
 
+    def test_runner_does_not_import_sitecustomize_from_the_folder(self):
+        marker = self.tmp / "sitecustomize-ran"
+        (self.tmp / "sitecustomize.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+        value = os.pathsep + str(self.tmp / "keep")
+        self.assertEqual(self.from_a_folder_with_decoys(value), value)
+        self.assertFalse(marker.exists())
+
     def test_runner_ignores_a_dot_pythonpath_entry(self):
         self.assertEqual(self.from_a_folder_with_decoys("."), ".")
 

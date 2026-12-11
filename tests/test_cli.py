@@ -242,7 +242,11 @@ class RunTests(CliTestCase):
                          "was not found; install it or choose the team with --manager / --workers\n")
         self.assertEqual((self.calls(), self.store().list_runs()), ([], []))
         self.assertTrue(self.ok("run", "--mode", "pair", "--workers", "codex", "write hello")
-                        .splitlines()[-1].startswith("done · "))   # a pair does not start antigravity
+                        .splitlines()[-1].startswith("done · "))
+        self.fake_log.unlink()
+        # a pair does not start antigravity, so it runs with the default team
+        self.assertTrue(self.ok("run", "--mode", "pair", "write hello")
+                        .splitlines()[-1].startswith("done · "))
 
     def test_bad_token_counts(self):
         for cap in ("inf", "nan", "1e999", "0.4"):
@@ -643,6 +647,83 @@ class InspectTests(CliTestCase):
         out = subprocess.run([str(bin_dir / "trio"), "--version"], cwd=self.tmp,
                              env=self.env(PYTHONPATH=""), capture_output=True, text=True,
                              timeout=TIMEOUT)
+        self.assertEqual((out.returncode, out.stdout, out.stderr),
+                         (0, f"trio {__version__}\n", ""))
+
+
+class IsolatedStartTests(CliTestCase):
+    """trio's command and MCP server ignore PYTHONPATH and the working folder entirely."""
+
+    def setUp(self):
+        super().setUp()
+        self.imported = self.tmp / "imported.log"
+        plant_decoys(self.work)
+        for name in ("string", "triolib/__init__"):
+            path = self.work / f"{name}.py"
+            path.write_text(self.record(name) + path.read_text())
+        for name in ("sitecustomize", "usercustomize"):
+            (self.work / f"{name}.py").write_text(self.record(name))
+        (self.work / "encodings").mkdir()
+        (self.work / "encodings" / "__init__.py").write_text(self.record("encodings"))
+        self.keep = self.tmp / "keep"
+        self.keep.mkdir()
+
+    def record(self, name):
+        return f"open({str(self.imported)!r}, 'a').write({name!r} + '\\n')\n"
+
+    def seen(self):
+        return self.imported.read_text().split() if self.imported.exists() else []
+
+    def values(self):
+        return (os.pathsep + str(self.keep), ".")
+
+    def direct(self, *args, value, stdin=None):
+        return subprocess.run([str(TRIO), *args], cwd=self.work, env=self.env(PYTHONPATH=value),
+                              input=stdin, capture_output=True, text=True, timeout=TIMEOUT)
+
+    def test_launcher_asks_for_isolated_mode(self):
+        self.assertEqual(TRIO.read_text().splitlines()[0], "#!/usr/bin/python3 -I")
+        self.assertTrue(os.access(TRIO, os.X_OK))
+
+    def test_version_through_the_shebang_imports_nothing_from_the_folder(self):
+        for value in self.values():
+            out = self.direct("--version", value=value)
+            self.assertEqual((out.returncode, out.stdout, out.stderr),
+                             (0, f"trio {__version__}\n", ""), value)
+            self.assertEqual(self.seen(), [], value)
+
+    def test_version_started_without_the_flag_is_protected_after_start_up(self):
+        shutil_rmtree = __import__("shutil").rmtree
+        shutil_rmtree(self.work / "encodings")   # cannot be prevented without the flag
+        for value in self.values():
+            out = subprocess.run([sys.executable, str(TRIO), "--version"], cwd=self.work,
+                                 env=self.env(PYTHONPATH=value), capture_output=True,
+                                 text=True, timeout=TIMEOUT)
+            self.assertEqual((out.returncode, out.stdout), (0, f"trio {__version__}\n"), value)
+            self.assertLessEqual(set(self.seen()), {"sitecustomize", "usercustomize"}, value)
+
+    def test_run_through_the_shebang(self):
+        # The tools get the person's PYTHONPATH on purpose, so a fake (a Python program) may
+        # start up from the decoys itself; only trio's own imports are checked.
+        __import__("shutil").rmtree(self.work / "encodings")
+        for value in self.values():
+            self.fake_log.unlink(missing_ok=True)
+            out = self.direct("run", "--mode", "pair", "write hello", value=value)
+            self.assertEqual((out.returncode, out.stderr), (0, ""), out.stdout)
+            self.assertTrue(out.stdout.splitlines()[-1].startswith("done · "), out.stdout)
+            self.assertEqual([c["pythonpath"] for c in self.calls()], [value, value])
+            self.assertLessEqual(set(self.seen()), {"sitecustomize", "usercustomize"}, value)
+
+    def test_mcp_through_the_shebang(self):
+        msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        for value in self.values():
+            out = self.direct("mcp", value=value, stdin=msg + "\n")
+            self.assertEqual((out.returncode, out.stderr), (0, ""))
+            self.assertIn("result", json.loads(out.stdout.splitlines()[0]))
+            self.assertEqual(self.seen(), [], value)
+
+    def test_pythonpath_naming_the_standard_library(self):
+        out = self.direct("--version", value=os.path.dirname(os.__file__))
         self.assertEqual((out.returncode, out.stdout, out.stderr),
                          (0, f"trio {__version__}\n", ""))
 

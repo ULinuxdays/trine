@@ -14,7 +14,6 @@ from pathlib import Path
 from .config import DEFAULT_CONFIG_TOML, TOOLS, ConfigError, load_config
 from .paths import config_path, state_dir
 
-PYTHON = "/usr/bin/python3"
 TIMEOUT = 30
 REPO = Path(__file__).resolve().parent.parent
 SIGN_IN = {"claude": ["auth", "status"], "codex": ["login", "status"],
@@ -27,14 +26,14 @@ def _bin(config: dict, tool: str) -> str:
 
 def register_commands(repo: Path, config: dict) -> list[list[str]]:
     t = str(repo / "trio")
-    claude = json.dumps({"type": "stdio", "command": PYTHON, "args": [t, "mcp"],
+    claude = json.dumps({"type": "stdio", "command": t, "args": ["mcp"],
                          "env": {"TRIO_CALLER": "claude"}})
     return [
         [_bin(config, "claude"), "mcp", "add-json", "--scope", "user", "trio", claude],
         [_bin(config, "codex"), "mcp", "add", "trio", "--env", "TRIO_CALLER=codex", "--",
-         PYTHON, t, "mcp"],
+         t, "mcp"],
         [_bin(config, "antigravity"), "mcp", "add", "--env", "TRIO_CALLER=antigravity",
-         "trio", PYTHON, t, "mcp"],
+         "trio", t, "mcp"],
     ]
 
 
