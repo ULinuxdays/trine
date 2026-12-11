@@ -6,6 +6,9 @@ FAKE_REPLIES in the tool's own event shapes. FAKE_DELAY, FAKE_EXIT,
 FAKE_STDERR and FAKE_MCP_LIST tune the call; management commands (mcp, auth,
 login, usage, --version) honour FAKE_EXIT and FAKE_STDERR too. FAKE_GRANDCHILD=<seconds> first
 starts a detached child (own session) that inherits stdout and sleeps that long. Every call is logged to FAKE_LOG.
+FAKE_DENY=<action> makes antigravity's first call play a refused tool call (an empty answer with
+denied_actions, exit 0, the headless notice on stderr) and answer normally on a call that carries
+--conversation; FAKE_DENY=always:<action> refuses every call.
 """
 import json
 import os
@@ -89,6 +92,23 @@ def antigravity_events(reply, sid):
     ]
 
 
+def refused_events(reply, sid, action):
+    events = antigravity_events(dict(reply, text="", structured=None), sid)
+    del events[1]   # no answer text
+    events[-1]["result"]["denied_actions"] = [{"action": action, "display_name": "Bash"}]
+    return events
+
+
+def refusal(tool, args):
+    """The refused action when this call is to play a refusal, else None."""
+    deny = os.environ.get("FAKE_DENY") or ""
+    if tool != "antigravity" or not deny:
+        return None
+    if deny.startswith("always:"):
+        return deny[len("always:"):]
+    return None if "--conversation" in args else deny
+
+
 EVENTS = {"claude": claude_events, "codex": codex_events,
           "antigravity": antigravity_events}
 
@@ -105,9 +125,17 @@ def main(tool, args):
         return int(os.environ.get("FAKE_EXIT") or 0)
 
     fixture = os.environ.get("FAKE_FIXTURE")
+    action = refusal(tool, args)
     if fixture:
         with open(fixture) as f:
             lines = f.read().splitlines()
+    elif action:
+        reply = pick_reply(prompt_of(tool, args))
+        lines = [json.dumps(e) for e in refused_events(reply, f"fake-{tool}-1", action)]
+        sys.stderr.write(f'jetski: no output produced — a tool required the "{action}" permission '
+                         "that headless mode cannot prompt for, so it was auto-denied. "
+                         "Alternatively, re-run with --dangerously-skip-permissions.\n")
+        sys.stderr.flush()
     else:
         reply = pick_reply(prompt_of(tool, args))
         lines = [json.dumps(e) for e in EVENTS[tool](reply, f"fake-{tool}-1")]

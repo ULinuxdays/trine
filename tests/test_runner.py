@@ -290,6 +290,165 @@ class RunJobTests(RunnerTestCase):
             run_job("j99")
 
 
+ASK_AGAIN = ("Your last tool call was refused (command): a headless job cannot be asked to "
+             "approve it. Do not try it again. Give your final answer now from what you have "
+             "already done and read, and say plainly what you could not do.")
+REFUSED = ("antigravity was refused permission for command and gave no answer "
+           "(a headless job cannot approve it)")
+VERDICT = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+
+
+class RefusalTests(RunnerTestCase):
+    """Antigravity ends its turn with no answer when a tool call is refused."""
+
+    def deny(self, value):
+        os.environ["FAKE_DENY"] = value
+        self.addCleanup(os.environ.pop, "FAKE_DENY", None)
+
+    def calls(self):
+        return [json.loads(x)["argv"] for x in self.fake_log.read_text().splitlines()]
+
+    @staticmethod
+    def flag(argv, name):
+        return argv[argv.index(name) + 1] if name in argv else None
+
+    def test_refused_once_asks_again(self):
+        self.deny("command")
+        self.replies({"match": "was refused", "text": '{"ok": true}', "structured": {"ok": True},
+                      "fresh": 30, "output": 5})
+        j = self.job(tool="antigravity", read_only=True, schema=VERDICT)
+        self.assertEqual(run_job(j), "done")
+        job = self.get(j)
+        self.assertEqual((job["result"], job["structured"]), ('{"ok": true}', {"ok": True}))
+        self.assertEqual(job["usage"], Usage(130, 0, 15))
+        self.assertEqual(job["session_id"], "fake-antigravity-1")
+        first, second = self.calls()
+        self.assertNotIn("--conversation", first)
+        self.assertEqual(self.flag(second, "--conversation"), "fake-antigravity-1")
+        self.assertEqual(self.flag(second, "-p"), ASK_AGAIN)
+        for name in ("--mode", "--effort", "--json-schema"):
+            self.assertEqual(self.flag(second, name), self.flag(first, name), name)
+        self.assertEqual(self.flag(second, "--mode"), "plan")
+        log = paths.log_path(j).read_text().splitlines()
+        self.assertEqual(len(log), 8)   # 3 events, the line, then 4 events
+        self.assertEqual(log[3], "trio: tool call refused (command); asking once more for an answer")
+        self.assertEqual(paths.err_path(j).read_text().count("jetski"), 1)
+
+    def test_live_usage_in_second_turn_includes_first(self):
+        self.deny("command")
+        os.environ["FAKE_DELAY"] = "0.1"
+        self.replies({"match": "was refused", "text": "answer", "fresh": 30, "output": 5})
+        j = self.job(tool="antigravity")
+        seen = []
+        real = runner._Job.save_usage
+
+        def spy(job):
+            real(job)
+            seen.append(job.usage)
+        with mock.patch.object(runner._Job, "save_usage", autospec=True, side_effect=spy):
+            self.assertEqual(run_job(j), "done")
+        self.assertEqual(seen[-1], Usage(130, 0, 15))
+        self.assertTrue(all(u.counted() >= 110 for u in seen[seen.index(Usage(100, 0, 10)):]))
+
+    def test_refused_always_fails_without_stderr(self):
+        self.deny("always:command")
+        j = self.job(tool="antigravity", read_only=True)
+        self.assertEqual(run_job(j), "failed")
+        job = self.get(j)
+        self.assertEqual(job["error"], REFUSED)
+        self.assertNotIn("dangerously", job["error"])
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.store.messages(self.run_row["id"]), [])
+
+    def test_refused_without_session_fails_at_once(self):
+        lines = (FIXTURES / "agy-refused.jsonl").read_text().splitlines()
+        lines[0] = json.dumps({"event": "init", "init": {}})
+        result = json.loads(lines[-1])
+        del result["result"]["conversation_id"]
+        lines[-1] = json.dumps(result)
+        fixture = self.tmp / "no-session.jsonl"
+        fixture.write_text("\n".join(lines) + "\n")
+        os.environ.update(FAKE_FIXTURE=str(fixture), FAKE_STDERR="re-run with --dangerously-x")
+        j = self.job(tool="antigravity")
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["error"], REFUSED)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_no_second_turn_over_cap(self):
+        self.deny("command")
+        j = self.job(tool="antigravity", cap=50)   # the first turn counts 110
+        self.assertEqual(run_job(j), "stopped_over_cap")
+        self.assertEqual(len(self.calls()), 1)
+
+    def between_turns(self, act):
+        """Run a refused job, doing `act(job)` once the first turn has ended."""
+        self.deny("command")
+        real = runner._Job.pump
+        turns = []
+
+        def pump(job, proc):
+            stopped = real(job, proc)
+            turns.append(stopped)
+            if len(turns) == 1:
+                act(job)
+            return stopped
+        j = self.job(tool="antigravity")
+        with mock.patch.object(runner._Job, "pump", autospec=True, side_effect=pump):
+            status = run_job(j, threading.Event())
+        self.assertEqual(turns, [None])
+        self.assertEqual(len(self.calls()), 1)
+        return status
+
+    def test_no_second_turn_when_cancelled(self):
+        self.assertEqual(self.between_turns(lambda job: job.cancel.set()), "cancelled")
+
+    def test_no_second_turn_past_time_limit(self):
+        def expire(job):
+            job.deadline = time.monotonic() - 1
+        self.assertEqual(self.between_turns(expire), "timed_out")
+
+    def test_second_turn_is_cancelled_like_the_first(self):
+        self.deny("command")
+        self.replies({"match": "was refused", "text": "slow"})
+        cancel = threading.Event()
+        real = runner._Job.take
+
+        def take(job, raw, log):
+            real(job, raw, log)
+            if len(self.calls()) == 2:
+                cancel.set()
+        j = self.job(tool="antigravity")
+        with mock.patch.object(runner._Job, "take", autospec=True, side_effect=take):
+            self.assertEqual(run_job(j, cancel), "cancelled")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_cumulative_usage_is_not_counted_twice(self):
+        job = runner._Job(self.store, self.get(self.job(tool="codex")), threading.Event())
+        job.state.usage = Usage(100, 20, 10)
+        job.save_usage()
+        job.before, job.state = job.total(), runner.ParseState()   # as ask_again does
+        job.save_usage()
+        self.assertEqual(job.usage, Usage(100, 20, 10))   # nothing reported yet: keep the first
+        job.state.usage = Usage(130, 40, 15)              # the session's running total
+        job.save_usage()
+        self.assertEqual((job.usage, job.total()), (Usage(130, 40, 15), Usage(130, 40, 15)))
+
+    def test_ordinary_job_starts_once(self):
+        j = self.job(tool="antigravity", read_only=True)
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertNotIn("trio:", paths.log_path(j).read_text())
+
+    def test_second_answer_notes_reach_the_board(self):
+        self.deny("command")
+        self.replies({"match": "was refused", "text": "done\nNOTES FOR TEAMMATES:\nport 9"})
+        j = self.job(tool="antigravity")
+        self.assertEqual(run_job(j), "done")
+        [msg] = self.store.messages(self.run_row["id"])
+        self.assertEqual((msg["sender"], msg["body"]), (f"antigravity:{j}", "port 9"))
+        self.assertEqual(self.get(j)["result"], "done\nNOTES FOR TEAMMATES:\nport 9")
+
+
 class GuardTests(RunnerTestCase):
     def test_job_not_queued_is_left_alone(self):
         for status in ("cancelled", "done"):

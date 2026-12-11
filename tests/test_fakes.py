@@ -80,6 +80,35 @@ class FakeToolTests(TrioTestCase):
         self.assertEqual(out.returncode, 3)
         self.assertIn("not signed in", out.stderr)
 
+    def agy(self, *extra, **env):
+        cmd = [str(FAKES / "agy"), "-p", "look", "--output-format", "stream-json", *extra]
+        return subprocess.run(cmd, env={**os.environ, **env}, cwd=self.tmp,
+                              capture_output=True, text=True, timeout=10)
+
+    def assert_refused(self, out, action="command"):
+        self.assertEqual(out.returncode, 0)
+        self.assertIn(f'the "{action}" permission', out.stderr)
+        s = self.parse("antigravity", out.stdout)
+        self.assertEqual((s.denied, s.text, s.error), ([action], "", None))
+        self.assertTrue(s.finished)
+        self.assertEqual(s.usage, Usage(100, 0, 10))
+        self.assertEqual(s.session_id, "fake-antigravity-1")
+        result = json.loads(out.stdout.splitlines()[-1])["result"]
+        self.assertEqual((result["status"], result["response"]), ("SUCCESS", ""))
+
+    def assert_answered(self, out):
+        self.assertEqual(out.returncode, 0)
+        s = self.parse("antigravity", out.stdout)
+        self.assertEqual((s.denied, s.text), ([], "ok"))
+
+    def test_refused_once(self):
+        self.assert_refused(self.agy(FAKE_DENY="command"))
+        self.assert_answered(self.agy("--conversation", "fake-antigravity-1", FAKE_DENY="command"))
+
+    def test_refused_always(self):
+        self.assert_refused(self.agy(FAKE_DENY="always:mcp"), "mcp")
+        self.assert_refused(self.agy("--conversation", "x", FAKE_DENY="always:mcp"), "mcp")
+
     def test_management_commands(self):
         for args in (["mcp", "list"], ["--version"], ["auth"], ["login"], ["usage"]):
             out = subprocess.run([str(FAKES / "agy")] + args, capture_output=True, text=True,

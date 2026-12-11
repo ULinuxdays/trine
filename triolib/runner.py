@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from . import paths
@@ -24,6 +25,9 @@ NOTES_MARKER = "NOTES FOR TEAMMATES:"
 GRACE_SECONDS = 5.0   # SIGTERM to SIGKILL when stopping a tool
 TICK_SECONDS = 0.05   # how often limits are checked while the tool is quiet
 DRAIN_SECONDS = 1.0   # after the tool exits, how long to keep reading output still in the pipe
+ASK_AGAIN = ("Your last tool call was refused ({actions}): a headless job cannot be asked to "
+             "approve it. Do not try it again. Give your final answer now from what you have "
+             "already done and read, and say plainly what you could not do.")
 
 
 NOTES_LIMIT = 1000
@@ -92,6 +96,10 @@ def run_job(job_id: str, cancel: "threading.Event | None" = None) -> str:
         store.close()
 
 
+class _NotStarted(Exception):
+    """The tool could not be started; the message says why."""
+
+
 class _Job:
     def __init__(self, store: Store, job: dict, cancel: threading.Event):
         self.store, self.job, self.cancel = store, job, cancel
@@ -99,6 +107,7 @@ class _Job:
         self.adapter = get_adapter(self.tool)
         self.state = ParseState()
         self.usage = Usage()
+        self.before = Usage()   # what the job's earlier turn reported, if it had one
         self.base = Usage()   # what a resumed cumulative session had already counted
         if self.adapter.cumulative and job["parent"]:
             parent = store.get_job(job["parent"])
@@ -109,8 +118,8 @@ class _Job:
         tool_cfg = cfg["tools"][self.tool]
         self.weight = cfg["weights"].get(self.tool, 1.0)
         self.deadline = time.monotonic() + cfg["job_timeout_minutes"] * 60
-        cwd = self.store.get_run(self.job["run_id"])["cwd"]
-        bin = tool_cfg["bin"]
+        self.cwd = self.store.get_run(self.job["run_id"])["cwd"]
+        self.bin = tool_cfg["bin"]
 
         spec = JobSpec(prompt=self.job["prompt"], tier=self.job["tier"],
                        read_only=self.job["read_only"], session_id=self.job["session_id"],
@@ -121,29 +130,63 @@ class _Job:
             schema_file.write_text(json.dumps(spec.schema))
             spec.schema_file = str(schema_file)
 
-        env = dict(os.environ, TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
-                   TRIO_DEPTH=str(int(os.environ.get("TRIO_DEPTH") or 0) + 1))
-        err_file = paths.err_path(self.id)
+        self.env = dict(os.environ, TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
+                        TRIO_DEPTH=str(int(os.environ.get("TRIO_DEPTH") or 0) + 1))
+        self.err_file = paths.err_path(self.id)
         try:
-            with open(err_file, "wb") as err:
-                proc = subprocess.Popen(self.adapter.command(bin, spec), cwd=cwd, env=env,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=err, start_new_session=True)
-        except FileNotFoundError as e:
-            where = f"working folder '{cwd}' " if e.filename == cwd else ""
-            return self.finish("failed", f"cannot run '{bin}': {where}not found", ran=False)
-        except OSError as e:
-            return self.finish("failed", f"cannot run '{bin}': {e.strerror}", ran=False)
+            stopped = self.turn(spec, "wb")
+        except _NotStarted as e:
+            return self.finish("failed", str(e), ran=False)
+        if not stopped and self.refused():
+            # A refused call ended the turn with no answer: ask once more on the same session,
+            # unless the job has already been cancelled or run out of time or budget.
+            stopped = self.stop_reason() or ("stopped_over_cap" if self.over_cap() else None)
+            if not stopped:
+                try:
+                    stopped = self.ask_again(spec)
+                except _NotStarted as e:
+                    return self.finish("failed", str(e))
+        if stopped:
+            return self.finish(stopped)
+        return self.finish(*self.outcome(self.returncode, self.err_file))
 
+    def turn(self, spec: JobSpec, err_mode: str) -> "str | None":
+        """Start the tool once and pump it to its end; a stop status if cancel or a limit ended it."""
+        try:
+            with open(self.err_file, err_mode) as err:
+                proc = subprocess.Popen(self.adapter.command(self.bin, spec), cwd=self.cwd,
+                                        env=self.env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=err,
+                                        start_new_session=True)
+        except FileNotFoundError as e:
+            where = f"working folder '{self.cwd}' " if e.filename == self.cwd else ""
+            raise _NotStarted(f"cannot run '{self.bin}': {where}not found")
+        except OSError as e:
+            raise _NotStarted(f"cannot run '{self.bin}': {e.strerror}")
         try:
             stopped = self.pump(proc)
         finally:
             if proc.poll() is None:   # an exception escaped the pump: never leave the tool behind
                 stop_tool(proc)
             proc.stdout.close()   # safe: nothing else reads it, and close never waits for the writer
-        if stopped:
-            return self.finish(stopped)
-        return self.finish(*self.outcome(proc.returncode, err_file))
+        self.returncode = proc.returncode
+        return stopped
+
+    def refused(self) -> bool:
+        """Whether a refused tool call cost this turn its answer on a session that can go on."""
+        s = self.state
+        return bool(s.denied and not s.text.strip() and s.session_id)
+
+    def ask_again(self, spec: JobSpec) -> "str | None":
+        """The job's one extra turn: ask the same session for an answer without the refused call."""
+        actions = ", ".join(self.state.denied)
+        with open(paths.log_path(self.id), "a") as log:
+            log.write(f"trio: tool call refused ({actions}); asking once more for an answer\n")
+        session_id = self.state.session_id
+        self.before = self.total()
+        self.state = ParseState(session_id=session_id)
+        return self.turn(replace(spec, session_id=session_id,
+                                 prompt=ASK_AGAIN.format(actions=actions)), "ab")
 
     def pump(self, proc) -> "str | None":
         """Feed output until the tool exits; a stop status if a limit or cancel ended it.
@@ -193,14 +236,22 @@ class _Job:
             return "cancelled"
         if time.monotonic() > self.deadline:
             return "timed_out"
-        cap = self.job["cap"] or 0
-        if cap > 0 and not self.state.finished \
-                and round(self.weight * self.usage.counted()) > cap:
+        if not self.state.finished and self.over_cap():
             return "stopped_over_cap"
         return None
 
+    def over_cap(self) -> bool:
+        cap = self.job["cap"] or 0
+        return cap > 0 and round(self.weight * self.usage.counted()) > cap
+
+    def total(self) -> Usage:
+        """What the tool has reported for this job's turns so far, as the tool counts it."""
+        if self.adapter.cumulative:   # each turn reports the session's running total
+            return self.state.usage if self.state.usage != Usage() else self.before
+        return self.before + self.state.usage
+
     def save_usage(self) -> None:
-        usage = self.state.usage.minus(self.base) if self.adapter.cumulative else self.state.usage
+        usage = self.total().minus(self.base) if self.adapter.cumulative else self.total()
         if usage != self.usage:
             self.usage = usage
             self.store.update_job(self.id, usage=usage)
@@ -208,6 +259,10 @@ class _Job:
     def outcome(self, returncode: int, err_file: Path) -> "tuple[str, str]":
         if returncode == 0 and not self.state.error and self.state.text.strip():
             return "done", ""
+        if self.state.denied and not self.state.text.strip():
+            return "failed", (f"{self.tool} was refused permission for "
+                              f"{', '.join(self.state.denied)} and gave no answer "
+                              "(a headless job cannot approve it)")
         stderr = err_file.read_text(errors="replace").strip()
         if self.state.error:
             return "failed", self.state.error
@@ -227,7 +282,7 @@ class _Job:
                       session_id=self.state.session_id or self.job["session_id"],
                       finished=time.time())
         if self.adapter.cumulative and ran:
-            fields["session_total"] = self.state.usage
+            fields["session_total"] = self.total()
         notes = notes_from(text)
         if notes:
             self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes)
