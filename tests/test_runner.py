@@ -169,6 +169,28 @@ class RunJobTests(RunnerTestCase):
                          "a NOTES FOR TEAMMATES: b")
         self.assertEqual(answer_without_notes("  plain answer \n"), "  plain answer \n")
 
+    def test_answer_without_notes_drops_a_dangling_heading(self):
+        self.assertEqual(answer_without_notes("done.\n\n### NOTES FOR TEAMMATES:\n- x"), "done.")
+        self.assertEqual(answer_without_notes("done.\n\n**NOTES FOR TEAMMATES:**\n- x"), "done.")
+        self.assertEqual(answer_without_notes("done.\n\n> _ NOTES FOR TEAMMATES:\n- x"), "done.")
+        self.assertEqual(answer_without_notes("use a_b_\nNOTES FOR TEAMMATES:\n- x"), "use a_b_")
+        self.assertEqual(answer_without_notes("see **bold**\nNOTES FOR TEAMMATES:\n- x"),
+                         "see **bold**")
+        self.assertEqual(answer_without_notes("### NOTES FOR TEAMMATES:\n- x"), "")
+
+    def test_notes_from_drops_emphasis_before_the_notes(self):
+        self.assertEqual(notes_from("a\n**NOTES FOR TEAMMATES:**\n- x"), "- x")
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:_ \n- *x*"), "- *x*")
+
+    def test_notes_that_open_with_none(self):
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\nNone. This job only asked for one word."),
+                         "")
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\nNothing. All done."), "")
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\n_none.\nnothing new_"), "")
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\nNone of the tests pass"),
+                         "None of the tests pass")
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\nNone.Really"), "None.Really")
+
     def test_codex_resume_subtracts_parent_session_total(self):
         parent = self.job(tool="codex", status="done", session_id="01a265b3",
                           session_total=Usage(2162, 24576, 67))

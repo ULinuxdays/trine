@@ -5,6 +5,7 @@ is the detached process `spawn_runner` starts; it turns SIGTERM into a cancel re
 """
 import json
 import os
+import re
 import selectors
 import signal
 import string
@@ -33,14 +34,17 @@ ASK_AGAIN = ("Your last tool call was refused ({actions}): a headless job cannot
 NOTES_LIMIT = 1000
 _NO_NOTES = {"", "none", "n/a", "na", "nothing", "no notes"}
 _NOTE_TRIM = string.whitespace + ".!*_\"'`"
+_SAYS_NONE = re.compile(r"(none|nothing)\.\s")   # "None. This job only asked for one word."
+_HEADING_LEFTOVER = string.whitespace + "#*_>"   # what a markdown heading leaves behind
 
 
 def notes_from(text: str) -> str:
     """The notes after the last marker, or "" when there are none or they say nothing."""
     if NOTES_MARKER not in text:
         return ""
-    notes = text.rsplit(NOTES_MARKER, 1)[1].strip()
-    if notes.strip(_NOTE_TRIM).lower() in _NO_NOTES:
+    notes = text.rsplit(NOTES_MARKER, 1)[1].lstrip(string.whitespace + "*_").strip()
+    said = notes.strip(_NOTE_TRIM).lower()
+    if said in _NO_NOTES or _SAYS_NONE.match(said):
         return ""
     return notes if len(notes) <= NOTES_LIMIT else notes[:NOTES_LIMIT] + " …"
 
@@ -49,7 +53,9 @@ def answer_without_notes(text: str) -> str:
     """The answer before the last notes marker; the whole text when there is none."""
     if NOTES_MARKER not in text:
         return text
-    return text.rsplit(NOTES_MARKER, 1)[0].rstrip()
+    answer = text.rsplit(NOTES_MARKER, 1)[0].rstrip()
+    rest, _, last = answer.rpartition("\n")
+    return rest.rstrip() if not last.strip(_HEADING_LEFTOVER) else answer
 
 
 def pid_alive(pid: int) -> bool:
