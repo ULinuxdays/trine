@@ -1,0 +1,106 @@
+import unittest
+
+from helpers import TrioTestCase
+from triolib.store import Store
+from triolib.usage import Usage
+
+
+class UsageTests(unittest.TestCase):
+    def test_counted(self):
+        self.assertEqual(Usage(10, 5, 3).counted(), 13)
+
+    def test_add(self):
+        self.assertEqual(Usage(10, 5, 3) + Usage(1, 1, 1, True), Usage(11, 6, 4, True))
+
+    def test_minus_floors_at_zero(self):
+        self.assertEqual(Usage(5, 5, 5).minus(Usage(9, 1, 2)), Usage(0, 4, 3))
+
+    def test_round_trip(self):
+        self.assertEqual(Usage.from_dict(Usage(1, 2, 3, True).to_dict()), Usage(1, 2, 3, True))
+        self.assertEqual(Usage.from_dict(None), Usage())
+
+
+class StoreTests(TrioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.store = Store(self.home / "t.db")
+        self.addCleanup(self.store.close)
+
+    def run1(self, **kw):
+        base = dict(mode="auto", flow="lead", cwd="/x", task="t", manager="claude",
+                    workers=["codex", "antigravity"])
+        base.update(kw)
+        return self.store.create_run(**base)
+
+    def test_runs(self):
+        r = self.run1()
+        self.assertEqual(r["id"], "r1")
+        self.assertEqual(self.run1()["id"], "r2")
+        got = self.store.get_run("r1")
+        self.assertEqual(got["workers"], ["codex", "antigravity"])
+        self.assertEqual(got["status"], "active")
+        self.assertIsNone(self.store.get_run("r9"))
+        self.assertEqual([x["id"] for x in self.store.list_runs()], ["r2", "r1"])
+        self.store.update_run("r1", status="done")
+        self.assertEqual(self.store.get_run("r1")["status"], "done")
+        with self.assertRaisesRegex(ValueError, "bogus"):
+            self.store.update_run("r1", bogus=1)
+
+    def test_jobs(self):
+        self.run1()
+        j = self.store.create_job(run_id="r1", tool="codex", role="worker")
+        self.assertEqual(j["id"], "j1")
+        self.assertEqual(j["usage"], Usage())
+        self.assertIs(j["read_only"], False)
+        self.assertEqual(j["status"], "queued")
+        self.store.update_job("j1", usage=Usage(5, 1, 2), structured={"a": 1},
+                              status="done", read_only=True,
+                              session_total=Usage(1, 1, 1))
+        got = self.store.get_job("j1")
+        self.assertEqual(got["usage"], Usage(5, 1, 2))
+        self.assertEqual(got["structured"], {"a": 1})
+        self.assertEqual(got["status"], "done")
+        self.assertIs(got["read_only"], True)
+        self.assertEqual(got["session_total"], Usage(1, 1, 1))
+        self.assertIsNone(got["schema"])
+        self.assertIsNone(self.store.get_job("j9"))
+        with self.assertRaisesRegex(ValueError, "bogus"):
+            self.store.update_job("j1", bogus=1)
+
+    def test_usage_by_tool(self):
+        self.run1()
+        self.store.create_job(run_id="r1", tool="codex")
+        self.store.create_job(run_id="r1", tool="codex")
+        self.store.update_job("j1", usage=Usage(5, 1, 2))
+        self.assertEqual(self.store.usage_by_tool("r1"), {"codex": Usage(5, 1, 2)})
+        self.store.update_job("j2", usage=Usage(1, 1, 1, True))
+        self.assertEqual(self.store.usage_by_tool("r1"),
+                         {"codex": Usage(6, 2, 3, True)})
+        self.assertEqual([j["id"] for j in self.store.list_jobs("r1")], ["j1", "j2"])
+
+    def test_messages(self):
+        self.run1()
+        self.assertEqual(self.store.post("r1", "claude", "a"), 1)
+        self.assertEqual(self.store.post("r1", "codex", "b", recipient="claude"), 2)
+        self.assertEqual([m["id"] for m in self.store.messages("r1", since=1)], [2])
+        self.assertEqual([m["id"] for m in self.store.messages("r1", limit=1)], [2])
+        self.assertEqual([m["id"] for m in self.store.messages("r1")], [1, 2])
+        self.assertEqual(self.store.messages("r1")[1]["recipient"], "claude")
+
+    def test_transaction_rolls_back(self):
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.run1()
+                raise RuntimeError
+        self.assertIsNone(self.store.get_run("r1"))
+
+    def test_second_store_sees_rows(self):
+        self.run1()
+        other = Store(self.home / "t.db")
+        self.addCleanup(other.close)
+        self.assertEqual(other.get_run("r1")["task"], "t")
+
+
+if __name__ == "__main__":
+    unittest.main()
