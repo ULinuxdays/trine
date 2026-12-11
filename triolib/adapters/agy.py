@@ -43,6 +43,11 @@ class AgyAdapter(Adapter):
                 state.structured = result["structured_output"]
             if result.get("status") != "SUCCESS":
                 state.error = f"antigravity ended with status {result.get('status')}"
+            response = result.get("response")
+            answered = (isinstance(response, str) and response.strip()) \
+                or isinstance(result.get("structured_output"), dict)
+            denied = _denied(result.get("denied_actions"))
+            state.denied = [] if answered else denied
 
     @staticmethod
     def _agent_step(state: ParseState, step: dict) -> None:
@@ -59,3 +64,17 @@ class AgyAdapter(Adapter):
             state.usage += Usage(as_int(u.get("input_tokens")),
                                  as_int(u.get("cache_read_tokens")),
                                  as_int(u.get("output_tokens")))
+
+
+def _denied(actions) -> "list[str]":
+    """The names of the refused actions, each once, in order."""
+    names = []
+    for entry in actions if isinstance(actions, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("action")
+        if not isinstance(name, str):
+            name = entry.get("display_name")
+        if isinstance(name, str) and name not in names:
+            names.append(name)
+    return names

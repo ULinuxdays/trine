@@ -23,6 +23,7 @@ class ParseState:
     usage: Usage = Usage()
     finished: bool = False
     error: "str | None" = None
+    denied: list = field(default_factory=list)   # refused actions, when they cost the answer
     scratch: dict = field(default_factory=dict, repr=False)  # adapter-private
 
 

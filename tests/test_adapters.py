@@ -115,6 +115,51 @@ class RobustnessTests(unittest.TestCase):
         self.assertTrue(state.error)
 
 
+
+class RefusalTests(unittest.TestCase):
+    def result(self, **fields):
+        state = ParseState()
+        get_adapter("agy").feed(state, json.dumps(
+            {"event": "result", "result": {"status": "SUCCESS", "response": "", **fields}}))
+        return state
+
+    def test_real_refusal(self):
+        s = parse("agy", "agy-refused")
+        self.assertEqual(s.denied, ["command"])
+        self.assertEqual(s.text, "")
+        self.assertTrue(s.finished)
+        self.assertIsNone(s.error)
+        self.assertEqual(s.session_id, "83806cc5-9dbd-453b-8e62-c76e50c67041")
+
+    def test_not_refused_when_answered(self):
+        denied = [{"action": "command", "display_name": "Bash"}]
+        self.assertEqual(self.result(denied_actions=denied, response="ok").denied, [])
+        self.assertEqual(self.result(denied_actions=denied, structured_output={"ok": True}).denied,
+                         [])
+        self.assertEqual(self.result(denied_actions=denied, response="  \n").denied, ["command"])
+        self.assertEqual(ParseState().denied, [])
+
+    def test_denied_action_shapes(self):
+        for given, want in (("x", []), ([1, "a", {}], []),
+                            ([{"display_name": "Bash"}], ["Bash"]),
+                            ([{"action": "mcp"}, {"action": "mcp"}], ["mcp"]),
+                            ([{"action": 5, "display_name": "Bash"}, {"action": "command"}],
+                             ["Bash", "command"]),
+                            ([{"action": None, "display_name": 3}], [])):
+            with self.subTest(given=given):
+                s = self.result(denied_actions=given)
+                self.assertEqual(s.denied, want)
+                self.assertIsNone(s.error)
+
+    def test_no_result_shape_raises(self):
+        result = lines("agy-refused")[-1]
+        for mutated in mutations(json.loads(result)):
+            try:
+                get_adapter("agy").feed(ParseState(), json.dumps(mutated))
+            except Exception as exc:
+                self.fail(f"raised {exc!r} on {json.dumps(mutated)[:200]}")
+
+
 BAD_VALUES = (None, 5, "s", [], [1], [[1]], {}, {"a": [1]}, True)
 SPECIFIC = {
     "claude": ['{"type":"assistant","message":{"content":5}}',
