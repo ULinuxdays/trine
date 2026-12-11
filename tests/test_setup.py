@@ -215,6 +215,30 @@ class SetupTests(SetupTestCase):
         self.assertTrue((skill_dirs(self.user_home)["claude"] / "SKILL.md").exists())
         self.assertFalse(any("None" in line for line in self.lines))
 
+    def test_linked_skill_file_is_left_alone(self):
+        self.write_config()
+        target = self.tmp / "elsewhere.md"
+        target.write_text("not trio's")
+        skill = skill_dirs(self.user_home)["codex"] / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.symlink_to(target)
+        self.assertEqual(self.setup(), 1)
+        self.assertEqual(target.read_text(), "not trio's")
+        self.assertTrue(skill.is_symlink())
+        self.assertIn(f"✗ codex: skill file {skill} is a link; left alone", self.lines)
+        self.assertTrue((skill_dirs(self.user_home)["claude"] / "SKILL.md").exists())
+
+    def test_dangling_skill_file_link_is_not_written_through(self):
+        self.write_config()
+        target = self.tmp / "nowhere.md"
+        skill = skill_dirs(self.user_home)["codex"] / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.symlink_to(target)
+        self.assertEqual(self.setup(), 1)
+        self.assertFalse(target.exists())
+        self.assertTrue(skill.is_symlink())
+        self.assertIn(f"✗ codex: skill file {skill} is a link; left alone", self.lines)
+
     def test_config_link_to_a_file_is_kept(self):
         real = self.tmp / "real.toml"
         self.write_config()
@@ -300,6 +324,17 @@ class RemoveTests(SetupTestCase):
         self.assertTrue((dev / "SKILL.md").exists())
         self.assertIn(f"✗ codex: skill folder {folder} is a link; left alone", self.lines)
         self.assertFalse(skill_dirs(self.user_home)["claude"].exists())
+
+    def test_remove_leaves_a_linked_skill_file(self):
+        skill = skill_dirs(self.user_home)["codex"] / "SKILL.md"
+        target = self.tmp / "elsewhere.md"
+        target.write_text("not trio's")
+        skill.unlink()
+        skill.symlink_to(target)
+        self.assertEqual(self.setup(remove=True), 1)
+        self.assertTrue(skill.is_symlink())
+        self.assertEqual(target.read_text(), "not trio's")
+        self.assertIn(f"✗ codex: skill file {skill} is a link; left alone", self.lines)
 
     def test_remove_twice(self):
         self.assertEqual(self.setup(remove=True), 0, self.lines)

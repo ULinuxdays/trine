@@ -79,10 +79,11 @@ def _why(e: OSError) -> str:
 
 
 def _linked_skill(tool: str, folder: Path, out) -> bool:
-    """Never write into or delete through a skill folder that is a link."""
-    if folder.is_symlink():
-        out(f"✗ {tool}: skill folder {folder} is a link; left alone")
-        return True
+    """Never write or delete through a skill folder, or its SKILL.md, that is a link."""
+    for kind, path in (("folder", folder), ("file", folder / "SKILL.md")):
+        if path.is_symlink():
+            out(f"✗ {tool}: skill {kind} {path} is a link; left alone")
+            return True
     return False
 
 
