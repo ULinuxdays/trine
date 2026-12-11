@@ -106,6 +106,10 @@ class BriefTests(TrioTestCase):
         self.assertIn("Board so far:\n(empty)", text)
         self.assertNotIn("read-only", text)
 
+    def test_board_not_shown(self):
+        text = brief(RUN, "worker", "t", 0, None)
+        self.assertIn("Board so far:\n(not shown for this job)", text)
+
     def test_subagent_wordings(self):
         def words(n):
             return brief(dict(RUN, subagents=n), "worker", "t", 0, [])
@@ -124,6 +128,11 @@ class RoleSheetTests(TrioTestCase):
 
     def test_no_ceiling(self):
         self.assertIn("no ceiling", role_sheet(dict(RUN, ceiling=0)))
+
+    def test_council_answers_alone(self):
+        self.assertEqual(RECIPES["council"].splitlines()[0],
+                         "1. Call `delegate` with the same question for the manager tool and each "
+                         "worker, as read-only jobs with `board` false, so each answers on its own.")
 
     def test_recipes(self):
         self.assertEqual(set(RECIPES), {"lead", "council", "relay", "pair"})

@@ -77,7 +77,10 @@ TOOLS = [
           tier={"type": "string", "enum": list(TIERS),
                 "description": "Effort tier; lowered to the run's limit for the role."},
           read_only={"type": "boolean",
-                     "description": "True to forbid a worker from changing files."}),
+                     "description": "True to forbid a worker from changing files."},
+          board={"type": "boolean", "default": True,
+                 "description": "Set false to hide the run's board from this job, for example "
+                                "for independent first answers in council mode."}),
     _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages.",
           ["jobs"],
           jobs={"type": "array", "items": {"type": "string", "minLength": 1},
@@ -204,7 +207,7 @@ def team_start(jobs, ctx, a):
 
 def delegate(jobs, ctx, a):
     job = jobs.start(a["run"], a["tool"], a["task"], role=a["role"], tier=a.get("tier"),
-                     read_only=a.get("read_only"))
+                     read_only=a.get("read_only"), board=a["board"])
     return _compact(_job_summary(job))
 
 

@@ -450,6 +450,11 @@ class SkillTests(SetupTestCase):
                         str(s["review_rounds"]), str(s["parallel"]), ceiling]
             self.assertEqual([c.strip("`") for c in rows[level]], expected)
 
+    def test_delegate_row_lists_board(self):
+        [row] = [r for r in self.table_rows() if r[0] == "`delegate`"]
+        optional = row[1].split("optional", 1)[1].split(")", 1)[0]
+        self.assertIn("`board`", optional)
+
     def test_worker_section(self):
         section = self.text.split("## If you were briefed by trio", 1)[1]
         self.assertIn("not available to workers", section)

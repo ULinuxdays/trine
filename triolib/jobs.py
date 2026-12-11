@@ -74,7 +74,7 @@ class Jobs:
     # -- jobs
 
     def start(self, run_id, tool, task, role="worker", tier=None, read_only=None,
-              schema=None) -> dict:
+              schema=None, board: bool = True) -> dict:
         self._refuse_workers()
         tool = canonical_tool(tool)
         if role not in ROLES:
@@ -91,9 +91,9 @@ class Jobs:
                 note = f"tier {chosen} is above the {role} limit for run {run_id}; using {limit}"
                 chosen = limit
             ro = bool(read_only) if role == "worker" else True
-            board = self.store.messages(run_id, limit=BOARD_LINES)
+            shown = self.store.messages(run_id, limit=BOARD_LINES) if board else None
             return dict(tool=tool, role=role, tier=chosen, read_only=ro, schema=schema,
-                        prompt=team.brief(run, role, task, cap, board, read_only=ro))
+                        prompt=team.brief(run, role, task, cap, shown, read_only=ro))
 
         job = self._launch(run_id, task, fields)
         if note:

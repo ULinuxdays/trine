@@ -34,9 +34,10 @@ class FakeJobs:
         self.pending.add(j["id"])
         return j
 
-    def start(self, run_id, tool, task, role="worker", tier=None, read_only=None, schema=None):
+    def start(self, run_id, tool, task, role="worker", tier=None, read_only=None, schema=None,
+              board=True):
         self.calls.append(dict(method="start", tool=tool, role=role, read_only=read_only,
-                               schema=schema, text=task))
+                               schema=schema, text=task, board=board))
         return self._next(tool, role)
 
     def reply(self, job_id, message, schema=None):
@@ -147,6 +148,21 @@ class CouncilTests(unittest.TestCase):
         for a in ("A2", "B2", "C2"):
             self.assertIn(a, last["text"])
         self.assertEqual(r, {"status": "done", "summary": "MERGED", "reason": None})
+        self.assertEqual([c["board"] for c in fake.calls[:3]], [False] * 3)
+        self.assertIs(last["board"], True)
+
+
+class BoardFlagTests(unittest.TestCase):
+    def test_only_council_first_answers_hide_the_board(self):
+        runs = [("pair", [job("v1"), job("", structured=BAD), job("v2"), job("", structured=OK)]),
+                ("relay", [job("P"), job("b"), job("", structured=OK)]),
+                ("lead", [plan(("codex", "a")), job("ra"),
+                          review(False, "w", new_tasks=[("codex", "c")]), job("rc"), review()])]
+        for flow, script in runs:
+            fake, r, _ = go(flow, script)
+            self.assertEqual(r["status"], "done", flow)
+            starts = [c for c in fake.calls if c["method"] == "start"]
+            self.assertTrue(all(c["board"] is True for c in starts), flow)
 
 
 def plan(*tasks):

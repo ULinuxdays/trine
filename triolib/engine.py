@@ -173,7 +173,8 @@ class _Engine:
     def council(self):
         tools = [self.run["manager"], *self.run["workers"][:2]]
         question = f"Answer this question. Do not edit any files.\n\n{self.task}"
-        firsts = self.group([lambda t=t: self.start(t, question, read_only=True) for t in tools])
+        firsts = self.group([lambda t=t: self.start(t, question, read_only=True, board=False)
+                             for t in tools])
         answers = [j["result"] or "" for j in firsts]
         self.best = answers[0]
 

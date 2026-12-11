@@ -216,6 +216,19 @@ class DelegateWaitTests(McpTestCase):
                          ("checker", "antigravity", "medium"))
         self.assertIn("medium", job["note"])
 
+    def test_delegate_board_flag(self):
+        self.ok("team_start", {"mode": "council"})
+        self.store.post("r1", "user", "earlier answer")
+        self.ok("delegate", {"run": "r1", "tool": "codex", "task": "q", "board": False})
+        self.ok("delegate", {"run": "r1", "tool": "claude", "task": "q"})
+        hidden, shown = (self.store.get_job(j)["prompt"] for j in ("j1", "j2"))
+        self.assertIn("(not shown for this job)", hidden)
+        self.assertNotIn("earlier answer", hidden)
+        self.assertIn("[user] earlier answer", shown)
+        text = self.refused("delegate", {"run": "r1", "tool": "codex", "task": "q",
+                                         "board": "no"})
+        self.assertIn("'board'", text)
+
     def test_delegate_refusals(self):
         self.ok("team_start", {"mode": "lead"})
         text = self.refused("delegate", {"run": "r1", "tool": "codex"})

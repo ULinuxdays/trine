@@ -22,7 +22,7 @@ opinion and `lead` for building. With no spend level named, use `low`.
 | Tool | What it does |
 |---|---|
 | `team_start` | Start a run (`mode`, optional `spend`, `task`, `cap`, `manager`, `workers`, `cwd`); returns the run id and the role sheet. |
-| `delegate` | Hand a job to a tool in a run (`run`, `tool`, `task`, optional `role`, `tier`, `read_only`); returns a job id at once. |
+| `delegate` | Hand a job to a tool in a run (`run`, `tool`, `task`, optional `role`, `tier`, `read_only`, `board`); returns a job id at once. |
 | `wait` | Wait for jobs (`jobs`) and get their answers and the newest board messages. |
 | `reply` | Send a follow-up (`job`, `message`) to a finished job's session; this starts a new job. |
 | `board_post` | Post a short message (`body`, optional `to`) on the run's shared board. |
@@ -57,7 +57,7 @@ The manager tool is named on the role sheet; it is usually you.
 
 ### council: all three answer, read each other, revise; one merged answer
 
-1. Call `delegate` with the same question for the manager tool and each worker, as read-only jobs.
+1. Call `delegate` with the same question for the manager tool and each worker, as read-only jobs with `board` false, so each answers on its own.
 2. Call `wait` with the three job ids until all have answered.
 3. `reply` to each job with the other two answers and ask it to revise or keep its answer; `wait` again.
 4. Merge the three final answers into one, or `delegate` a read-only merge job to the manager tool and `wait`.

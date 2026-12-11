@@ -10,7 +10,7 @@ RECIPES = {
 4. Review the work: `reply` to a job to send it back with fixes, or `delegate` a new part; at most the review rounds above.
 5. When finished, call `status` and report its usage line.""",
     "council": """\
-1. Call `delegate` with the same question for the manager tool and each worker, as read-only jobs.
+1. Call `delegate` with the same question for the manager tool and each worker, as read-only jobs with `board` false, so each answers on its own.
 2. Call `wait` with the three job ids until all have answered.
 3. `reply` to each job with the other two answers and ask it to revise or keep its answer; `wait` again.
 4. Merge the three final answers into one, or `delegate` a read-only merge job to the manager tool and `wait`.
@@ -74,7 +74,9 @@ def _subagent_line(n: int) -> str:
     return f"You may use up to {n} of your own subagents."
 
 
-def brief(run: dict, role: str, task: str, cap: int, board: list, read_only=False) -> str:
+def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
+          read_only=False) -> str:
+    """A worker's prompt; `board` None means the board is not shown to this job."""
     budget = f"Budget: about {fmt_tokens(cap)} tokens for this job." if cap \
         else "Budget: no fixed limit."
     rules = [budget, _subagent_line(run["subagents"])]
@@ -83,7 +85,10 @@ def brief(run: dict, role: str, task: str, cap: int, board: list, read_only=Fals
                      "Give your answer in your final message.")
     rules.append("Do not call trio's tools or the trio command: they are not available "
                  "to workers.")
-    lines = [f"[{m['sender']}] {m['body']}" for m in board] or ["(empty)"]
+    if board is None:
+        lines = ["(not shown for this job)"]
+    else:
+        lines = [f"[{m['sender']}] {m['body']}" for m in board] or ["(empty)"]
     return "\n\n".join([
         f"You are working as a {role} on trio run {run['id']}, briefed by another AI agent.",
         task,
