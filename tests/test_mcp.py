@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import time
 
 from helpers import TrioTestCase
@@ -11,7 +12,9 @@ from triolib.jobs import Jobs
 from triolib.mcp_server import _HANDLERS, PROTOCOLS, RESULT_LIMIT, TOOLS, handle, serve
 from triolib.store import Store
 
-WORKER_REFUSAL = "this agent is a trio worker (depth 1); workers cannot start jobs or teams"
+WORKER_REFUSAL = ("this agent is a trio worker (depth 1); trio's tools are not available to "
+                  "workers. Put anything your teammates need under \"NOTES FOR TEAMMATES:\" at "
+                  "the end of your answer.")
 NAMES = {"team_start", "delegate", "wait", "reply", "board_post", "board_read", "status",
          "cancel"}
 
@@ -272,87 +275,54 @@ class DelegateWaitTests(McpTestCase):
 
 
 class WorkerTests(McpTestCase):
-    def test_worker_cannot_delegate_but_can_post(self):
-        self.run_and_job()
-        self.store.update_job("j1", tool="codex")
-        ctx = {"depth": 1, "run": "r1", "job": "j1", "caller": "claude"}
-        worker = self.make(depth=1)
-        text = self.refused("delegate", {"run": "r1", "tool": "claude", "task": "x"},
-                            jobs=worker, ctx=ctx)
-        self.assertEqual(text, WORKER_REFUSAL)
-        self.assertEqual(self.ok("board_post", {"body": "hi"}, jobs=worker, ctx=ctx),
-                         "posted #1")
-        self.assertEqual(self.store.messages("r1")[0]["sender"], "codex:j1")
-        out = json.loads(self.ok("board_read", {}, jobs=worker, ctx=ctx))
-        self.assertEqual(out["messages"][0]["body"], "hi")
-        self.assertIn("r1: used", self.ok("status", {}, jobs=worker, ctx=ctx))
-
-    def test_worker_cannot_start_teams_or_reply(self):
-        self.run_and_job()
-        self.store.update_job("j1", status="done", session_id="s1")
-        ctx = {"depth": 1, "run": "r1", "job": "j1", "caller": "claude"}
-        worker = self.make(depth=1)
-        self.assertEqual(self.refused("team_start", {"mode": "lead"}, jobs=worker, ctx=ctx),
-                         WORKER_REFUSAL)
-        self.assertEqual(self.refused("reply", {"job": "j1", "message": "m"}, jobs=worker,
-                                      ctx=ctx), WORKER_REFUSAL)
-
-
-class WorkerConfinementTests(McpTestCase):
-    """A worker's server may touch only the worker's own run."""
-    OTHER = "this agent is a trio worker in run r1; it cannot use run r2"
+    """At worker depth the server offers no tools and refuses every call."""
 
     def setUp(self):
         super().setUp()
-        self.run_and_job()                     # r1, j1 (the worker's own job)
-        self.ok("team_start", {"mode": "pair"})
-        self.ok("delegate", {"run": "r2", "tool": "codex", "task": "other"})   # j2 in r2
-        self.store.post("r2", "user", "r2 note")
+        self.run_and_job()                     # r1, j1 started at depth 0
+        self.store.update_job("j1", session_id="s1")
         self.worker = self.make(depth=1)
-        self.ctx1 = {"depth": 1, "run": "r1", "job": "j1", "caller": "claude"}
+        self.wctx = {"depth": 1, "run": "r1", "job": "j1", "caller": "claude"}
 
-    def as_worker(self, name, args, ctx=None):
-        return self.call(name, args, jobs=self.worker, ctx=ctx or self.ctx1)
+    def test_no_tools_listed(self):
+        reply = self.request("tools/list", jobs=self.worker, ctx=self.wctx)
+        self.assertEqual(reply["result"], {"tools": []})
 
-    def test_other_run_is_refused(self):
-        for name, args in [("board_post", {"run": "r2", "body": "planted"}),
-                           ("board_read", {"run": "r2"}),
-                           ("status", {"run": "r2"}),
-                           ("wait", {"jobs": ["j1", "j2"], "seconds": 0})]:
-            self.assertEqual(self.as_worker(name, args), (True, self.OTHER), name)
-        self.assertEqual([m["body"] for m in self.store.messages("r2")], ["r2 note"])
+    def test_every_call_is_refused(self):
+        args = {"team_start": {"mode": "lead"},
+                "delegate": {"run": "r1", "tool": "codex", "task": "x"},
+                "wait": {"jobs": ["j1"], "seconds": 0},
+                "reply": {"job": "j1", "message": "m"},
+                "board_post": {"body": "planted"}, "board_read": {}, "status": {},
+                "cancel": {"job": "j1"}, "nope": {"x": 1}}
+        self.assertEqual(set(args) - {"nope"}, NAMES)
+        for name, a in args.items():
+            self.assertEqual(self.call(name, a, jobs=self.worker, ctx=self.wctx),
+                             (True, WORKER_REFUSAL), name)
+        self.assertEqual(self.store.messages("r1"), [])
+        self.assertEqual([j["id"] for j in self.store.list_jobs("r1")], ["j1"])
+        self.assertEqual(self.store.list_runs(5)[0]["id"], "r1")
+        self.assertEqual(self.spawn.calls, ["j1"])
+        self.assertEqual(self.store.get_job("j1")["status"], "queued")
 
-    def test_cancel_is_refused(self):
-        for job in ("j1", "j2"):
-            self.assertEqual(self.as_worker("cancel", {"job": job}), (
-                True, "this agent is a trio worker (depth 1); workers cannot cancel jobs"))
-            self.assertEqual(self.store.get_job(job)["status"], "queued")
+    def test_initialize_and_ping_still_answer(self):
+        reply = self.request("initialize", {"protocolVersion": "2025-06-18"},
+                             jobs=self.worker, ctx=self.wctx)
+        self.assertEqual(reply["result"]["serverInfo"]["name"], "trio")
+        self.assertEqual(self.request("ping", jobs=self.worker, ctx=self.wctx)["result"], {})
 
-    def test_own_run_still_works(self):
-        for run in ({"run": "r1"}, {}):
-            self.assertFalse(self.as_worker("board_post", dict(run, body="ok"))[0])
-            self.assertFalse(self.as_worker("board_read", run)[0])
-            self.assertFalse(self.as_worker("status", run)[0])
-        self.store.update_job("j1", status="done")
-        self.assertFalse(self.as_worker("wait", {"jobs": ["j1"], "seconds": 0})[0])
+    def test_depth_below_max_depth_has_the_tools(self):
+        self.write_config(top_toml="wait_seconds = 0.2\nmax_depth = 2")
+        deeper = self.make(depth=1)
+        tools = self.request("tools/list", jobs=deeper, ctx=self.wctx)["result"]["tools"]
+        self.assertEqual({t["name"] for t in tools}, NAMES)
+        self.assertIn("trio run r2", self.ok("team_start", {"mode": "pair"}, jobs=deeper,
+                                             ctx=self.wctx))
 
-    def test_unknown_own_run_is_refused(self):
-        ctx = dict(self.ctx1, run=None)
-        for name, args in [("board_post", {"run": "r1", "body": "x"}), ("board_read", {}),
-                           ("status", {}), ("wait", {"jobs": ["j1"], "seconds": 0}),
-                           ("cancel", {"job": "j1"})]:
-            self.assertEqual(self.as_worker(name, args, ctx=ctx),
-                             (True, "this agent is a trio worker but its run is unknown"), name)
-
-    def test_depth_zero_is_not_confined(self):
-        ctx = dict(self.ctx, run="r1")
-        for name, args in [("board_post", {"run": "r2", "body": "fine"}),
-                           ("board_read", {"run": "r2"}), ("status", {"run": "r2"}),
-                           ("wait", {"jobs": ["j1", "j2"], "seconds": 0}),
-                           ("cancel", {"job": "j2"})]:
-            is_error, text = self.call(name, args, ctx=ctx)
-            self.assertFalse(is_error, (name, text))
-        self.assertEqual(self.store.get_job("j2")["status"], "cancelled")
+    def test_tool_descriptions_have_no_worker_wording(self):
+        for tool in TOOLS:
+            self.assertNotIn("worker can", tool["description"], tool["name"])
+            self.assertNotIn("workers cannot", tool["description"], tool["name"])
 
 
 class BoardTests(McpTestCase):
@@ -460,3 +430,14 @@ class ServeTests(McpTestCase):
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "trio")
         self.assertTrue(replies[1]["result"]["isError"])
         self.assertIn("wait_seconds", replies[1]["result"]["content"][0]["text"])
+
+    def test_broken_config_worker_uses_default_max_depth(self):
+        self.config_file.write_text("wait_seconds = -1\n")
+        os.environ["TRIO_DEPTH"] = "1"
+        msgs = [{"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "status", "arguments": {}}}]
+        with contextlib.redirect_stderr(io.StringIO()):
+            replies = self.serve("".join(json.dumps(m) + "\n" for m in msgs))
+        self.assertEqual(replies[0]["result"], {"tools": []})
+        self.assertEqual(replies[1]["result"]["content"][0]["text"], WORKER_REFUSAL)

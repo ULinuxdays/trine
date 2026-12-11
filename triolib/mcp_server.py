@@ -1,6 +1,7 @@
 """The stdio MCP server (`trio mcp`): newline-delimited JSON-RPC 2.0, eight tools over Jobs.
 
-Every message comes from an AI agent and is untrusted. All policy lives in Jobs; this
+Every message comes from an AI agent and is untrusted. A worker (depth at or above
+max_depth) gets no tools at all. Otherwise all policy lives in Jobs; this
 module only checks arguments against each tool's inputSchema, calls Jobs and the store,
 and turns the results into text.
 """
@@ -10,9 +11,10 @@ import sqlite3
 import sys
 
 from . import __version__
-from .config import TIERS, ConfigError, load_config, parse_tokens
+from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens
 from .context import worker_context
 from .jobs import Jobs, TrioError, usage_line
+from .runner import NOTES_MARKER
 from .team import role_sheet
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -50,7 +52,6 @@ def _tool(name, description, required=(), **properties):
 
 
 _RUN_OPT = "Run id such as r1; defaults to the run this agent is working in."
-_OWN_RUN = " A trio worker can use only its own run."
 
 TOOLS = [
     _tool("team_start",
@@ -77,8 +78,8 @@ TOOLS = [
                 "description": "Effort tier; lowered to the run's limit for the role."},
           read_only={"type": "boolean",
                      "description": "True to forbid a worker from changing files."}),
-    _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages."
-          + _OWN_RUN, ["jobs"],
+    _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages.",
+          ["jobs"],
           jobs={"type": "array", "items": {"type": "string", "minLength": 1},
                 "minItems": 1, "maxItems": MAX_WAIT_JOBS,
                 "description": "Job ids to wait for, such as [\"j1\", \"j2\"]."},
@@ -87,17 +88,17 @@ TOOLS = [
           ["job", "message"],
           job=_name("Job id such as j1 whose session to continue."),
           message=_text("The follow-up, such as fixes to make or questions to answer.")),
-    _tool("board_post", "Post a short message on the run's shared board." + _OWN_RUN, ["body"],
+    _tool("board_post", "Post a short message on the run's shared board.", ["body"],
           body=_text("The message, at most 4000 characters.", maxLength=BOARD_LIMIT),
           run=_name(_RUN_OPT),
           to=_text("Who the message is for, such as codex; omit for everyone.")),
-    _tool("board_read", "Read the run's shared board, oldest message first." + _OWN_RUN,
+    _tool("board_read", "Read the run's shared board, oldest message first.",
           run=_name(_RUN_OPT),
           since=_number("Only messages with an id above this number.")),
     _tool("status", "Show runs, their jobs and token usage; the newest five runs if no run "
-                    "is given or known." + _OWN_RUN,
+                    "is given or known.",
           run=_name(_RUN_OPT)),
-    _tool("cancel", "Cancel a job that is queued or running; trio workers cannot.", ["job"],
+    _tool("cancel", "Cancel a job that is queued or running.", ["job"],
           job=_name("Job id such as j1.")),
 ]
 _SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
@@ -179,20 +180,7 @@ def _job_summary(job: dict) -> dict:
     return out
 
 
-def _confine(ctx, run_id=None) -> None:
-    """Inside a worker, refuse anything outside the worker's own run (a worker may have
-    read hostile content). Outside a worker, allow everything."""
-    if ctx["depth"] < 1:
-        return
-    own = ctx.get("run")
-    if not own:
-        raise TrioError("this agent is a trio worker but its run is unknown")
-    if run_id is not None and run_id != own:
-        raise TrioError(f"this agent is a trio worker in run {own}; it cannot use run {run_id}")
-
-
 def _run_for(jobs, ctx, args) -> str:
-    _confine(ctx, args.get("run"))
     run_id = args.get("run") or ctx.get("run")
     if not run_id:
         raise ArgError("a run is needed: pass 'run', such as r1")
@@ -221,11 +209,6 @@ def delegate(jobs, ctx, a):
 
 
 def wait(jobs, ctx, a):
-    _confine(ctx)
-    for job_id in a["jobs"]:
-        job = jobs.store.get_job(job_id)
-        if job is not None:   # an unknown id is reported by Jobs.wait
-            _confine(ctx, job["run_id"])
     limit = jobs.config["wait_seconds"]
     done = jobs.wait(a["jobs"], timeout=min(a.get("seconds", limit), limit))
     entries = []
@@ -263,17 +246,12 @@ def board_read(jobs, ctx, a):
 
 
 def status(jobs, ctx, a):
-    _confine(ctx, a.get("run"))
     data = jobs.status(a.get("run") or ctx.get("run"))
     lines = [f"{r['id']}: {usage_line(r)}" for r in data["runs"]]
     return "\n".join([_compact(data), *lines])
 
 
 def cancel(jobs, ctx, a):
-    _confine(ctx)
-    if ctx["depth"] >= 1:
-        raise TrioError(f"this agent is a trio worker (depth {ctx['depth']}); "
-                        "workers cannot cancel jobs")
     job = jobs.cancel(a["job"])
     return _compact({"job": job["id"], "status": job["status"]})
 
@@ -282,8 +260,19 @@ _HANDLERS = {f.__name__: f for f in (team_start, delegate, wait, reply, board_po
                                      board_read, status, cancel)}
 
 
+def _is_worker(jobs, ctx) -> bool:
+    """The test Jobs uses; a server without a usable config assumes the default limit."""
+    max_depth = DEFAULTS["max_depth"] if isinstance(jobs, _Unavailable) \
+        else jobs.config["max_depth"]
+    return ctx["depth"] >= max_depth
+
+
 def call_tool(name: str, args, jobs, ctx) -> dict:
     try:
+        if _is_worker(jobs, ctx):
+            raise TrioError(f"this agent is a trio worker (depth {ctx['depth']}); trio's tools "
+                            "are not available to workers. Put anything your teammates need "
+                            f'under "{NOTES_MARKER}" at the end of your answer.')
         if name not in _HANDLERS:
             raise ArgError(f"unknown tool '{name}'; use {', '.join(_HANDLERS)}")
         text, is_error = _HANDLERS[name](jobs, ctx, check_args(name, args)), False
@@ -318,7 +307,7 @@ def handle(msg, jobs, ctx: dict) -> "dict | None":
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        result = {"tools": [] if _is_worker(jobs, ctx) else TOOLS}
     elif method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return _error(msg_id, INVALID_PARAMS, "tools/call needs params with a string 'name'")
