@@ -8,6 +8,7 @@ class CodexAdapter(Adapter):
     name = "codex"
     live_usage = False
     cumulative = True
+    read_only_commands = True
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":
         mode = "read-only" if spec.read_only else "workspace-write"

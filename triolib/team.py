@@ -1,4 +1,5 @@
 """Team settings: who manages, who works, at what tiers; the role sheet and worker briefs."""
+from .adapters import get_adapter
 from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens, parse_tokens
 from .runner import NOTES_MARKER
 
@@ -36,12 +37,21 @@ def _mode(config: dict, mode: str) -> dict:
     return modes[mode]
 
 
+def _seat(workers: list, flow: str) -> list:
+    """Default order: a tool whose read-only mode can run commands takes the checker's seat."""
+    if flow not in ("relay", "pair"):
+        return workers
+    can = [w for w in workers if get_adapter(w).read_only_commands]
+    rest = [w for w in workers if w not in can]
+    return rest + can if flow == "relay" else can + rest
+
+
 def cast(config, mode, caller=None, manager=None, workers=None) -> dict:
     m = _mode(config, mode)
     manager = canonical_tool(manager or m.get("manager") or caller or config["default_manager"])
     workers = [canonical_tool(w) for w in (workers or m.get("workers") or [])]
     if not workers:
-        workers = [t for t in TOOLS if t != manager]
+        workers = _seat([t for t in TOOLS if t != manager], m["flow"])
     if len(workers) == 1:
         workers = workers * 2
     return {"flow": m["flow"], "manager": manager, "workers": workers}

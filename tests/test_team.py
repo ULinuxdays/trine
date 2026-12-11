@@ -1,3 +1,6 @@
+import unittest
+from pathlib import Path
+
 from helpers import TrioTestCase
 from triolib.config import ConfigError, load_config
 from triolib.team import RECIPES, brief, cast, role_sheet, run_fields
@@ -26,6 +29,38 @@ class CastTests(TrioTestCase):
         got = cast(self.cfg, "lead", caller="claude", manager="antigravity", workers=["codex"])
         self.assertEqual((got["manager"], got["workers"]), ("antigravity", ["codex", "codex"]))
 
+    def test_default_workers_ordered_by_flow(self):
+        cfg = self.cfg
+        for mode, kw, want in [
+                ("relay", {}, ["antigravity", "codex"]),
+                ("pair", {}, ["codex", "antigravity"]),
+                ("lead", {}, ["codex", "antigravity"]),
+                ("council", {}, ["codex", "antigravity"]),
+                ("relay", {"manager": "antigravity"}, ["claude", "codex"]),
+                ("pair", {"manager": "antigravity"}, ["codex", "claude"]),
+                ("relay", {"manager": "codex"}, ["claude", "antigravity"]),
+                ("pair", {"manager": "codex"}, ["claude", "antigravity"]),
+                ("relay", {"caller": "antigravity"}, ["claude", "codex"])]:
+            with self.subTest(mode=mode, kw=kw):
+                self.assertEqual(cast(cfg, mode, **kw)["workers"], want)
+
+    def test_named_workers_never_reordered(self):
+        self.assertEqual(cast(self.cfg, "relay", workers=["codex", "antigravity"])["workers"],
+                         ["codex", "antigravity"])
+        self.assertEqual(cast(self.cfg, "relay", workers=["codex"])["workers"],
+                         ["codex", "codex"])
+        self.write_config('[modes.mine]\nflow = "relay"\n'
+                          'workers = ["codex", "antigravity"]\n'
+                          '[modes.bare]\nflow = "relay"\n')
+        cfg = load_config()
+        self.assertEqual(cast(cfg, "mine")["workers"], ["codex", "antigravity"])
+        self.assertEqual(cast(cfg, "bare")["workers"], ["antigravity", "codex"])
+
+    def test_run_fields_and_sheet_use_cast_order(self):
+        f = run_fields(self.cfg, "relay", "low")
+        self.assertEqual(f["workers"], ["antigravity", "codex"])
+        self.assertIn("workers: antigravity, codex (", role_sheet(dict(RUN, **f, id="r1")))
+
     def test_aliases(self):
         got = cast(self.cfg, "pair", caller="agy")
         self.assertEqual(got["manager"], "antigravity")
@@ -43,6 +78,15 @@ class CastTests(TrioTestCase):
         with self.assertRaises(ConfigError) as e:
             cast(self.cfg, "nope")
         self.assertIn("available: council, lead, pair, relay", str(e.exception))
+
+
+class ReadmeTests(unittest.TestCase):
+    def test_checker_seat_sentence(self):
+        text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+        want = ("When you don't name the workers, Codex takes the checker's seat in `relay` "
+                "and `pair` if it is on the team: its read-only sandbox can still run tests.")
+        self.assertIn(want, " ".join(text.split()))
+        self.assertLess(len(text.splitlines()), 90)
 
 
 class RunFieldsTests(TrioTestCase):

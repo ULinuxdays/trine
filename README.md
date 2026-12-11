@@ -50,6 +50,9 @@ other tools, reviews their work, and ends by telling you the run's usage.
 | `relay` | Plan, build, check, each by a different tool | Changes that need a check |
 | `pair` | One does, one checks | Cheapest collaboration |
 
+When you don't name the workers, Codex takes the checker's seat in `relay` and `pair`
+if it is on the team: its read-only sandbox can still run tests.
+
 Add your own under `[modes.<name>]` in the config.
 
 ## Spend levels

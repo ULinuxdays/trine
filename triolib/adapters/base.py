@@ -31,6 +31,7 @@ class Adapter:
     name: str
     live_usage: bool
     cumulative: bool = False
+    read_only_commands: bool = False   # read-only mode can still run shell commands
     read_only_note: str = ""   # a rule line for this tool's read-only jobs
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":

@@ -273,6 +273,11 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(get_adapter("claude").read_only_note, "")
         self.assertEqual(get_adapter("codex").read_only_note, "")
 
+    def test_read_only_commands(self):
+        self.assertIs(get_adapter("codex").read_only_commands, True)
+        self.assertIs(get_adapter("claude").read_only_commands, False)
+        self.assertIs(get_adapter("antigravity").read_only_commands, False)
+
 
 if __name__ == "__main__":
     unittest.main()

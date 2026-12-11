@@ -1,6 +1,9 @@
 import json
 import unittest
 
+from helpers import TrioTestCase
+from triolib.config import load_config
+from triolib.team import run_fields
 from triolib.engine import (PLAN_SCHEMA, REVIEW_SCHEMA, VERDICT_SCHEMA, cut, cut_bytes,
                             run_mode)
 from triolib.jobs import TrioError
@@ -158,6 +161,17 @@ class RelayTests(unittest.TestCase):
                                   job("", structured=OK)])
         self.assertEqual(shape(fake)[3:], [("reply", "j2", None), ("reply", "j3", None)])
         self.assertEqual(r["summary"], "b2")
+
+
+class DefaultRelayTeamTests(TrioTestCase):
+    def test_default_team_builds_with_antigravity_checks_with_codex(self):
+        self.write_config()
+        run = dict(run_fields(load_config(), "relay", "low"), id="r1")
+        fake = FakeJobs([job("P"), job("built"), job("", structured=OK)])
+        run_mode(fake, run, "the task", out=lambda _l: None)
+        self.assertEqual(shape(fake), [("start", "claude", "manager"),
+                                       ("start", "antigravity", "worker"),
+                                       ("start", "codex", "checker")])
 
 
 class CouncilTests(unittest.TestCase):
