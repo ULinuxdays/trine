@@ -3,10 +3,12 @@
 Run as `fake_tool.py <tool> <args...>`. Driven entirely by the environment:
 FAKE_FIXTURE replays a recorded file; otherwise a reply is synthesized from
 FAKE_REPLIES in the tool's own event shapes. FAKE_DELAY, FAKE_EXIT,
-FAKE_STDERR and FAKE_MCP_LIST tune the call. Every call is logged to FAKE_LOG.
+FAKE_STDERR and FAKE_MCP_LIST tune the call. FAKE_GRANDCHILD=<seconds> first
+starts a detached child (own session) that inherits stdout and sleeps that long. Every call is logged to FAKE_LOG.
 """
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -108,6 +110,11 @@ def main(tool, args):
     else:
         reply = pick_reply(prompt_of(tool, args))
         lines = [json.dumps(e) for e in EVENTS[tool](reply, f"fake-{tool}-1")]
+
+    if os.environ.get("FAKE_GRANDCHILD"):
+        subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[1]))",
+                          os.environ["FAKE_GRANDCHILD"], "fake-grandchild"],
+                         stdin=subprocess.DEVNULL, start_new_session=True)
 
     delay = float(os.environ.get("FAKE_DELAY") or 0)
     for line in lines:

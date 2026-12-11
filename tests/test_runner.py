@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -71,8 +72,8 @@ class RunnerTestCase(TrioTestCase):
         self.config_file.write_text(
             self.config_file.read_text().replace(self.fake_bin(tool), str(path)))
 
-    def fakes_alive(self):
-        """Pids of fake tools started by this test (found by their FAKE_LOG)."""
+    def fakes_alive(self, kind=b"fake_tool.py"):
+        """Pids of fake tools (or, with kind, their grandchildren) started by this test."""
         marker = f"FAKE_LOG={self.fake_log}".encode()
         found = []
         for proc in Path("/proc").iterdir():
@@ -83,7 +84,7 @@ class RunnerTestCase(TrioTestCase):
                 cmdline = (proc / "cmdline").read_bytes()
             except OSError:
                 continue
-            if marker in env and b"fake_tool.py" in cmdline and pid_alive(int(proc.name)):
+            if marker in env and kind in cmdline and pid_alive(int(proc.name)):
                 found.append(int(proc.name))
         return found
 
@@ -269,6 +270,55 @@ class RunJobTests(RunnerTestCase):
     def test_unknown_job(self):
         with self.assertRaises(LookupError):
             run_job("j99")
+
+
+class GuardTests(RunnerTestCase):
+    def test_job_not_queued_is_left_alone(self):
+        for status in ("cancelled", "done"):
+            with self.subTest(status=status):
+                j = self.job(status=status)
+                self.assertEqual(run_job(j), status)
+                job = self.get(j)
+                self.assertEqual((job["status"], job["pid"], job["started"]),
+                                 (status, None, None))
+                self.assertFalse(self.fake_log.exists())
+
+
+class GrandchildTests(RunnerTestCase):
+    """A detached grandchild keeps the tool's stdout open long after the tool is gone."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["FAKE_GRANDCHILD"] = "30"
+        self.addCleanup(self.kill_grandchildren)
+
+    def kill_grandchildren(self):
+        for pid in self.fakes_alive(b"fake-grandchild"):
+            kill_quietly(pid)
+        self.assertTrue(wait_for(lambda: not self.fakes_alive(b"fake-grandchild"), 3))
+
+    def run_bounded(self, job_id, seconds):
+        result = []
+        thread = threading.Thread(target=lambda: result.append(run_job(job_id)), daemon=True)
+        thread.start()
+        thread.join(seconds)
+        self.addCleanup(thread.join, 5)
+        self.assertFalse(thread.is_alive(), f"run_job still blocked after {seconds} s")
+        return result[0]
+
+    def test_tool_exits_with_answer(self):
+        j = self.job()
+        self.assertEqual(self.run_bounded(j, 4), "done")
+        job = self.get(j)
+        self.assertEqual((job["result"], job["usage"]), ("ok", Usage(100, 0, 10)))
+        self.assertTrue(self.fakes_alive(b"fake-grandchild"))
+
+    def test_stopped_over_cap(self):
+        os.environ["FAKE_FIXTURE"] = str(FIXTURES / "claude-write.jsonl")
+        os.environ["FAKE_DELAY"] = "0.2"
+        j = self.job(cap=100)
+        self.assertEqual(self.run_bounded(j, 4), "stopped_over_cap")
+        self.assertEqual(self.get(j)["status"], "stopped_over_cap")
 
 
 class ProcessTests(RunnerTestCase):

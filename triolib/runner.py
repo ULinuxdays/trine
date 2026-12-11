@@ -5,7 +5,7 @@ is the detached process `spawn_runner` starts; it turns SIGTERM into a cancel re
 """
 import json
 import os
-import queue
+import selectors
 import signal
 import subprocess
 import sys
@@ -22,7 +22,7 @@ from .usage import Usage
 NOTES_MARKER = "NOTES FOR TEAMMATES:"
 GRACE_SECONDS = 5.0   # SIGTERM to SIGKILL when stopping a tool
 TICK_SECONDS = 0.05   # how often limits are checked while the tool is quiet
-_EOF = object()
+DRAIN_SECONDS = 1.0   # after the tool exits, how long to keep reading output still in the pipe
 
 
 def notes_from(text: str) -> str:
@@ -54,10 +54,13 @@ def run_job(job_id: str, cancel: "threading.Event | None" = None) -> str:
     """Run one job to a terminal status and return it. Setting `cancel` stops the tool."""
     store = Store()
     try:
-        job = store.get_job(job_id)
-        if job is None:
-            raise LookupError(f"unknown job {job_id!r}")
-        store.update_job(job_id, status="running", pid=os.getpid(), started=time.time())
+        with store.transaction():   # claim the job atomically: a second runner sees it taken
+            job = store.get_job(job_id)
+            if job is None:
+                raise LookupError(f"unknown job {job_id!r}")
+            if job["status"] != "queued":
+                return job["status"]   # already running or ended: never revive it
+            store.update_job(job_id, status="running", pid=os.getpid(), started=time.time())
         try:
             return _Job(store, job, cancel or threading.Event()).run()
         except Exception as e:
@@ -116,40 +119,53 @@ class _Job:
         finally:
             if proc.poll() is None:   # an exception escaped the pump: never leave the tool behind
                 stop_tool(proc)
-            proc.stdout.close()
+            proc.stdout.close()   # safe: nothing else reads it, and close never waits for the writer
         if stopped:
             return self.finish(stopped)
         return self.finish(*self.outcome(proc.returncode, err_file))
 
     def pump(self, proc) -> "str | None":
-        """Feed output until the tool exits; a stop status if a limit or cancel ended it."""
-        lines: queue.Queue = queue.Queue()
-        reader = threading.Thread(target=_read_lines, args=(proc.stdout, lines), daemon=True)
-        reader.start()
-        eof = False
-        with open(paths.log_path(self.id), "a") as log:
+        """Feed output until the tool exits; a stop status if a limit or cancel ended it.
+
+        Reads the raw pipe on this thread with a timeout, so nothing ever blocks on it:
+        a detached grandchild may hold stdout open long after the tool itself is gone.
+        """
+        fd = proc.stdout.fileno()
+        pending, eof, exited = b"", False, None
+        with selectors.DefaultSelector() as sel, open(paths.log_path(self.id), "a") as log:
+            sel.register(fd, selectors.EVENT_READ)
             while True:
                 reason = self.stop_reason()
                 if reason:
                     stop_tool(proc)
-                    reader.join(1)
                     return reason
+                if proc.poll() is not None:
+                    exited = exited or time.monotonic()
+                    if eof or time.monotonic() - exited > DRAIN_SECONDS:
+                        break
                 if eof:
-                    if proc.poll() is not None:
-                        return None
                     time.sleep(TICK_SECONDS)
                     continue
-                try:
-                    line = lines.get(timeout=TICK_SECONDS)
-                except queue.Empty:
+                if not sel.select(TICK_SECONDS):
                     continue
-                if line is _EOF:
+                chunk = os.read(fd, 65536)
+                if not chunk:
                     eof = True
+                    sel.unregister(fd)
                     continue
-                log.write(line if line.endswith("\n") else line + "\n")
-                log.flush()
-                self.adapter.feed(self.state, line)
-                self.save_usage()
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    self.take(line, log)
+            if pending:
+                self.take(pending, log)
+        return None
+
+    def take(self, raw: bytes, log) -> None:
+        line = raw.decode("utf-8", errors="replace")
+        log.write(line + "\n")
+        log.flush()
+        self.adapter.feed(self.state, line)
+        self.save_usage()
 
     def stop_reason(self) -> "str | None":
         if self.cancel.is_set():
@@ -195,16 +211,6 @@ class _Job:
             self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes_from(text))
         self.store.update_job(self.id, **fields)
         return status
-
-
-def _read_lines(stream, lines: queue.Queue) -> None:
-    try:
-        for raw in stream:
-            lines.put(raw.decode("utf-8", errors="replace"))
-    except (OSError, ValueError):
-        pass   # the stream was closed under us after the tool was stopped
-    finally:
-        lines.put(_EOF)
 
 
 def stop_tool(proc: subprocess.Popen) -> None:
