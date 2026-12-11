@@ -3,7 +3,7 @@ from pathlib import Path
 
 from helpers import TrioTestCase
 from triolib.config import ConfigError, load_config
-from triolib.team import RECIPES, brief, cast, role_sheet, run_fields
+from triolib.team import RECIPES, brief, cast, role_sheet, run_fields, seats
 
 RUN = {"id": "r3", "mode": "lead", "flow": "lead", "spend": "low", "manager": "claude",
        "workers": ["codex", "antigravity"], "manager_tier": "medium", "worker_tier": "low",
@@ -78,6 +78,22 @@ class CastTests(TrioTestCase):
         with self.assertRaises(ConfigError) as e:
             cast(self.cfg, "nope")
         self.assertIn("available: council, lead, pair, relay", str(e.exception))
+
+
+class SeatsTests(unittest.TestCase):
+    def test_tools_a_flow_starts(self):
+        workers = ["codex", "antigravity", "claude"]
+        self.assertEqual(seats("lead", "claude", workers), ["claude", "codex", "antigravity"])
+        self.assertEqual(seats("council", "claude", workers), ["claude", "codex", "antigravity"])
+        self.assertEqual(seats("relay", "claude", workers), ["claude", "codex", "antigravity"])
+        self.assertEqual(seats("pair", "claude", workers), ["claude", "codex"])
+
+    def test_distinct_tools_manager_first(self):
+        self.assertEqual(seats("pair", "codex", ["codex", "codex"]), ["codex"])
+        self.assertEqual(seats("lead", "codex", ["claude", "codex", "claude"]),
+                         ["codex", "claude"])
+        self.assertEqual(seats("relay", "codex", ["antigravity", "claude", "codex"]),
+                         ["codex", "antigravity", "claude"])
 
 
 class ReadmeTests(unittest.TestCase):

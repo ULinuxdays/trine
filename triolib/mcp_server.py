@@ -7,15 +7,16 @@ and turns the results into text.
 """
 import json
 import math
+import os
 import sqlite3
 import sys
 
 from . import __version__
 from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens
-from .context import worker_context
+from .context import runner_ancestors, worker_context
 from .jobs import Jobs, TrioError, usage_line
 from .paths import StateError
-from .runner import NOTES_MARKER
+from .runner import NOTES_MARKER, claimed_depth
 from .store import ACTIVE
 from .team import role_sheet
 
@@ -362,7 +363,11 @@ class _Unavailable:
 def serve(stdin=None, stdout=None) -> None:
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
-    ctx = worker_context()
+    try:
+        ctx = worker_context()
+    except (StateError, OSError, sqlite3.Error):   # the run of a job is read from the store
+        depth = max(claimed_depth(os.environ), len(runner_ancestors()))
+        ctx = {"depth": depth, "run": None, "job": None, "caller": None}
     try:
         jobs = Jobs(config=load_config(), depth=ctx["depth"])   # config first: no stray store
     except (ConfigError, TrioError, StateError, OSError, sqlite3.Error) as e:

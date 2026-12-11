@@ -234,6 +234,21 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(run_job(child), "done")
         self.assertEqual(self.get(child)["usage"], Usage(14440, 0, 16))
 
+    def test_codex_follow_up_that_never_started_keeps_the_session_total(self):
+        before = Usage(2162, 24576, 67)
+        parent = self.job(tool="codex", status="done", session_id="01a265b3",
+                          session_total=before)
+        self.set_bin("codex", "/nonexistent/codex")
+        unstarted = self.job(tool="codex", parent=parent, session_id="01a265b3")
+        self.assertEqual(run_job(unstarted), "failed")
+        self.assertEqual(self.get(unstarted)["session_total"], before)
+        self.config_file.write_text(
+            self.config_file.read_text().replace("/nonexistent/codex", self.fake_bin("codex")))
+        child = self.job(tool="codex", parent=unstarted, session_id="01a265b3")
+        os.environ["FAKE_FIXTURE"] = str(FIXTURES / "codex-resume-schema.jsonl")
+        self.assertEqual(run_job(child), "done")
+        self.assertEqual(self.get(child)["usage"], Usage(14440, 0, 16))
+
     def test_stopped_over_cap(self):
         os.environ["FAKE_FIXTURE"] = str(FIXTURES / "claude-write.jsonl")
         os.environ["FAKE_DELAY"] = "0.2"
@@ -573,6 +588,20 @@ class StopToolTests(RunnerTestCase):
         self.config(top="job_timeout_minutes = 0.01\n")   # 0.6 s
         self.assertEqual(run_job(self.job()), "timed_out")
         self.assertEqual(self.fakes_alive(b"fake-stubborn"), [])
+
+
+class ReapedToolTests(RunnerTestCase):
+    def test_a_stop_after_the_tool_was_reaped_signals_nothing(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        with os.fdopen(r, "rb") as stdout:
+            proc = mock.Mock(stdout=stdout, returncode=0)
+            job = runner._Job.__new__(runner._Job)
+            job.id = self.job()
+            with mock.patch.object(runner._Job, "stop_reason", return_value="cancelled"), \
+                    mock.patch.object(runner, "stop_tool") as stop:
+                self.assertEqual(job.pump(proc), "cancelled")
+            stop.assert_not_called()
 
 
 class GuardTests(RunnerTestCase):

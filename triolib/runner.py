@@ -238,7 +238,8 @@ class _Job:
             while True:
                 reason = self.stop_reason()
                 if reason:
-                    stop_tool(proc)
+                    if proc.returncode is None:   # already reaped: its pid may be reused
+                        stop_tool(proc)
                     return reason
                 if proc.poll() is not None:
                     exited = exited or time.monotonic()
@@ -324,9 +325,10 @@ class _Job:
                       structured=self.state.structured,
                       session_id=self.state.session_id or self.job["session_id"],
                       finished=time.time())
-        if self.adapter.cumulative and ran:
-            # A turn that reported nothing leaves the session's total where it was.
-            fields["session_total"] = self.total() if self.total() != Usage() else self.base
+        if self.adapter.cumulative:
+            # A turn that reported nothing, or never ran, leaves the session's total where it was.
+            ended_with = self.total() if ran and self.total() != Usage() else self.base
+            fields["session_total"] = ended_with
         notes = notes_from(text)
         if notes:
             self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes)

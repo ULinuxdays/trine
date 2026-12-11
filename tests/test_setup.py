@@ -161,7 +161,7 @@ class SetupTests(SetupTestCase):
             self.assertEqual(self.setup(), 1, self.lines)
             self.assertEqual(Path(os.readlink(self.link())), target)
             self.assertIn(f"✗ link: {self.link()} points to {target}, not this repo's trio; "
-                          "left alone", self.lines)
+                          "left alone; remove it yourself if it is stale", self.lines)
             for f in self.skill_files():
                 self.assertTrue(f.exists())
 
@@ -333,7 +333,7 @@ class RemoveTests(SetupTestCase):
         self.assertEqual(self.setup(remove=True), 1)
         self.assertEqual(Path(os.readlink(self.link())), other)
         self.assertIn(f"✗ link: {self.link()} points to {other}, not this repo's trio; "
-                      "left alone", self.lines)
+                      "left alone; remove it yourself if it is stale", self.lines)
 
     def test_remove_ignores_unregister_failures(self):
         os.environ.update(FAKE_EXIT="1", FAKE_STDERR="no such server")
@@ -553,7 +553,8 @@ class ReadmeTests(SetupTestCase):
                 "It needs Linux, Python 3.11 or newer at `/usr/bin/python3` (standard library "
                 "only), and the tools you put on a team, signed in.",
                 "`trio run` exits 0 when done, 3 when done with review issues left unresolved, "
-                "1 when stopped or failed, 2 on bad usage, 130 when interrupted.",
+                "1 when stopped or failed, 2 when trio refuses the command (bad usage, an unknown run "
+                "or tool, a missing program), 130 when interrupted.",
                 "The first time, your tool may ask you to approve trio's tools; allow them."):
             self.assertIn(line, flat)
         self.assertIn("trio cap r7 2M         # raise the ceiling of a run an agent is still "

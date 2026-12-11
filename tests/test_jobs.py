@@ -73,6 +73,18 @@ class StartTests(JobsTestCase):
         run = jobs.start_run("pair", cwd=str(self.tmp), workers=["codex"])
         self.assertEqual((run["manager"], run["workers"]), ("claude", ["codex", "codex"]))
 
+    def test_start_run_checks_only_the_seats_the_flow_uses(self):
+        self.config_file.write_text(self.config_file.read_text().replace(
+            str(FAKES / "agy"), "/nonexistent/agy"))
+        jobs = self.make()
+        run = jobs.start_run("pair", cwd=str(self.tmp))   # claude and codex only
+        self.assertEqual(run["workers"], ["codex", "antigravity"])
+        with self.assertRaises(TrioError) as e:
+            jobs.start_run("relay", cwd=str(self.tmp))
+        self.assertEqual(str(e.exception),
+                         "antigravity is on this team but its program '/nonexistent/agy' was not "
+                         "found; install it or choose the team with --manager / --workers")
+
     def test_start_run_cwd_defaults_to_absolute_current(self):
         self.assertEqual(self.jobs.start_run("pair")["cwd"], os.path.abspath(os.getcwd()))
         self.assertEqual(self.jobs.start_run("pair", cwd=".")["cwd"], os.path.abspath("."))

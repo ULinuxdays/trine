@@ -244,6 +244,12 @@ class LeadTests(unittest.TestCase):
             self.assertIn(part, rv["text"])
         self.assertEqual(r, {"status": "done", "summary": "all good", "reason": None})
 
+    def test_summary_drops_the_notes_for_teammates(self):
+        script = [plan(("codex", "a")), job("ra"),
+                  review(summary="All done.\n\nNOTES FOR TEAMMATES:\n- x")]
+        _, r, _ = go("lead", script)
+        self.assertEqual(r["summary"], "All done.")
+
     def test_unknown_tool_goes_to_workers_in_turn(self):
         script = [plan(("gpt", "a"), ("gpt", "b")), job("x"), job("y"), review()]
         fake, _, _ = go("lead", script)

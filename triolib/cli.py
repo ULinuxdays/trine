@@ -80,16 +80,19 @@ def cmd_run(jobs: Jobs, args) -> int:
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
     saved, run = {}, None
+    # Read before any handler is installed: under `nohup` SIGHUP arrives ignored, and stays so.
+    stops = tuple(sig for sig in STOP_SIGNALS
+                  if not (sig == signal.SIGHUP and signal.getsignal(sig) is signal.SIG_IGN))
     try:
-        for sig in STOP_SIGNALS:
+        for sig in stops:
             saved[sig] = signal.signal(sig, _interrupt)
         # Hold stop signals until the run exists, so one cannot leave it behind unstopped.
-        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        signal.pthread_sigmask(signal.SIG_BLOCK, stops)
         try:
             run = jobs.start_run(args.mode, args.spend, cwd=cwd, task=task,
                                  manager=args.manager, workers=workers, cap=cap)
         finally:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
         say(f"run {run['id']} · {run['mode']} · {run['spend']} · "
             f"ceiling {_ceiling(run['ceiling'])}")
         result = run_mode(jobs, run, task, out=say)

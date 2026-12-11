@@ -30,10 +30,10 @@ trio stop r7           # stop a run; trio stop j3 cancels one job
 trio cap r7 2M         # raise the ceiling of a run an agent is still driving (0 for none)
 ```
 
-`trio run` exits 0 when done, 3 when done with review issues left unresolved, 1 when stopped
-or failed, 2 on bad usage, 130 when interrupted.
-
-`--manager` and `--workers codex,agy` choose who plays what; `--cwd` sets the folder.
+`trio run` exits 0 when done, 3 when done with review issues left unresolved, 1 when stopped or
+failed, 2 when trio refuses the command (bad usage, an unknown run or tool, a missing program),
+130 when interrupted. `--manager` and `--workers codex,agy` choose who plays what; `--cwd` sets
+the folder.
 
 ## From inside Claude Code, Codex or Antigravity
 

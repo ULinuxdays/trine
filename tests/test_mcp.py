@@ -508,6 +508,22 @@ class ServeTests(McpTestCase):
         self.assertTrue(text.startswith(f"cannot use the state folder {state}: "), text)
         self.assertEqual(replies[1]["result"]["serverInfo"]["name"], "trio")
 
+    def test_worker_with_an_unusable_state_folder_stays_up_and_refuses(self):
+        state = self.tmp / "state-file"
+        state.write_text("not a folder")
+        os.environ.update(TRIO_HOME=str(state), TRIO_DEPTH="1", TRIO_JOB="j1")
+        msgs = [json.loads(self.init_line(1)),
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "status", "arguments": {}}}]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            replies = self.serve("".join(json.dumps(m) + "\n" for m in msgs))
+        self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "trio")
+        self.assertEqual(replies[1]["result"], {"tools": []})
+        self.assertEqual(replies[2]["result"]["content"][0]["text"], WORKER_REFUSAL)
+        self.assertNotIn("Traceback", err.getvalue())
+
     def test_broken_config_worker_uses_default_max_depth(self):
         self.config_file.write_text("wait_seconds = -1\n")
         os.environ["TRIO_DEPTH"] = "1"

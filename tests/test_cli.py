@@ -237,12 +237,12 @@ class RunTests(CliTestCase):
     def test_missing_program_is_found_before_anything_is_paid_for(self):
         self.config_file.write_text(self.config_file.read_text().replace(
             str(cli_fakes("agy")), "/nonexistent/agy"))
-        self.assertEqual(self.fails("run", "--mode", "pair", "write hello"),
+        self.assertEqual(self.fails("run", "--mode", "relay", "write hello"),
                          "trio: antigravity is on this team but its program '/nonexistent/agy' "
                          "was not found; install it or choose the team with --manager / --workers\n")
         self.assertEqual((self.calls(), self.store().list_runs()), ([], []))
         self.assertTrue(self.ok("run", "--mode", "pair", "--workers", "codex", "write hello")
-                        .splitlines()[-1].startswith("done · "))
+                        .splitlines()[-1].startswith("done · "))   # a pair does not start antigravity
 
     def test_bad_token_counts(self):
         for cap in ("inf", "nan", "1e999", "0.4"):
@@ -370,7 +370,9 @@ class InterruptTests(CliTestCase):
         proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
                                 cwd=self.work, env=self.env(FAKE_DELAY="20"),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, text=True,
+                                # a test run under nohup must still see a plain SIGHUP
+                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
         self.addCleanup(_kill, proc)
         lines = []
 
@@ -404,6 +406,22 @@ class InterruptTests(CliTestCase):
 
     def test_sighup_stops_the_run(self):
         self.interrupt(signal.SIGHUP)
+
+    def test_sighup_is_left_alone_when_inherited_as_ignored(self):
+        proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
+                                cwd=self.work, env=self.env(FAKE_DELAY="3"),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True,
+                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.addCleanup(_kill, proc)
+        store = self.store()
+        self.assertTrue(wait_for(lambda: (store.get_job("j1") or {}).get("status") == "running",
+                                 TIMEOUT))
+        proc.send_signal(signal.SIGHUP)
+        out, err = proc.communicate(timeout=TIMEOUT)
+        self.assertEqual((proc.returncode, err), (0, ""), out)
+        self.assertTrue(out.splitlines()[-1].startswith("done · "), out)
+        self.assertEqual(store.get_run("r1")["status"], "done")
 
     def test_quiet_line_survives_a_dead_terminal(self):
         with mock.patch.object(cli, "say", side_effect=OSError(errno.EIO, "Input/output error")), \

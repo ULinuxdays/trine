@@ -68,7 +68,7 @@ class Jobs:
         cwd = os.path.abspath(cwd or os.getcwd())
         if not os.path.isdir(cwd):
             raise TrioError(f"no such folder {cwd}")
-        for tool in dict.fromkeys([fields["manager"], *fields["workers"]]):
+        for tool in team.seats(fields["flow"], fields["manager"], fields["workers"]):
             program = self.config["tools"][tool]["bin"]
             if shutil.which(program) is None:
                 raise TrioError(f"{tool} is on this team but its program '{program}' was not "

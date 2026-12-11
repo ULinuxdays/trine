@@ -174,7 +174,8 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
         out(f"✗ link: {link} exists and is not a link; remove it yourself")
         ok = False
     elif link.is_symlink() and not _links_to(link, target):
-        out(f"✗ link: {link} points to {os.readlink(link)}, not this repo's trio; left alone")
+        out(f"✗ link: {link} points to {os.readlink(link)}, not this repo's trio; "
+            "left alone; remove it yourself if it is stale")
         ok = False
     else:
         try:
@@ -225,7 +226,8 @@ def _remove(repo: Path, home: Path, out) -> int:
 
     link = _link(home)
     if link.is_symlink() and not _links_to(link, repo / "trio"):
-        out(f"✗ link: {link} points to {os.readlink(link)}, not this repo's trio; left alone")
+        out(f"✗ link: {link} points to {os.readlink(link)}, not this repo's trio; "
+            "left alone; remove it yourself if it is stale")
         ok = False
     elif link.is_symlink():
         try:

@@ -57,6 +57,13 @@ def cast(config, mode, caller=None, manager=None, workers=None) -> dict:
     return {"flow": m["flow"], "manager": manager, "workers": workers}
 
 
+def seats(flow: str, manager: str, workers: list) -> list:
+    """The distinct tools a flow starts, manager first: what must be installed to run it."""
+    used = {"lead": workers, "council": workers[:2], "relay": workers[:2],
+            "pair": workers[:1]}[flow]
+    return list(dict.fromkeys([manager, *used]))
+
+
 def run_fields(config, mode, spend, caller=None, manager=None, workers=None, cap=None) -> dict:
     team = cast(config, mode, caller, manager, workers)
     levels = config["spend"]

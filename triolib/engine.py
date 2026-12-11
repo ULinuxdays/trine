@@ -313,7 +313,7 @@ class _Engine:
         r = job.get("structured")
         if not isinstance(r, dict) or not isinstance(r.get("done"), bool):
             raise _Stop("manager returned no review")
-        self.best = r["summary"] if isinstance(r.get("summary"), str) else ""
+        self.best = answer_without_notes(r["summary"]) if isinstance(r.get("summary"), str) else ""
         merged = {}    # thread -> follow-up messages, in the order given
         skipped = 0
         for f in as_list(r.get("followups")):
