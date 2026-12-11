@@ -45,10 +45,40 @@ split across the three, and every run ends with a line saying what it used.
 - Token caps are uneven: Claude has `--max-budget-usd`; Codex's `token_budget`
   is "under development"; Antigravity has only `--print-timeout`. A cap that
   covers all three has to be enforced by `trio` itself.
-- Not yet verified (needs a tiny paid call per tool, so it is build step 2):
-  the exact JSON each tool prints headless, whether each reports token usage,
-  and whether a headless worker may call MCP tools without a prompt. The design
-  below works whichever way those come out.
+- Still unverified: whether a headless worker may call MCP tools without a
+  prompt. It can only be tested once the MCP server exists; the design works
+  either way.
+
+### Probe results (2026-12-11, fixtures in `tests/fixtures/`)
+
+Every tool wrote a file without prompting, resumed its session, returned a
+schema-shaped answer, and reported token usage.
+
+| | Claude | Codex | Antigravity |
+|---|---|---|---|
+| Headless command | `claude -p … --output-format stream-json --verbose` | `codex exec --json --skip-git-repo-check …` | `agy -p … --output-format stream-json` |
+| Effort | `--effort <tier>` | `-c model_reasoning_effort=<tier>` | `--effort <tier>` |
+| Doing role | `--permission-mode auto` | `-s workspace-write -c approval_policy="never"` | `--mode auto` |
+| Checking role | `--permission-mode plan` | `-s read-only` | `--mode plan` |
+| Resume | `--resume <session_id>` | `codex exec resume <thread_id> …` (no `-s`/`-C`; use `-c sandbox_mode=…` and the process cwd) | `--conversation <conversation_id>` |
+| Schema | `--json-schema '<json>'` → `result.structured_output` | `--output-schema <file>` → final `agent_message` text is the JSON | `--json-schema '<json>'` → `result.structured_output` |
+| Session id | `result.session_id` | `thread.started.thread_id` | `init.conversation_id` |
+| Final text | `result.result` | last `item.completed` with `item.type == "agent_message"` | `result.response` |
+| Usage arrives | per assistant message (live) and in `result.usage` | only in `turn.completed` (end of turn) | per finished `agent_response` step (live) and in `result.usage` |
+| Fresh input | `input_tokens + cache_creation_input_tokens` | `input_tokens − cached_input_tokens` | `input_tokens` |
+| Cached input | `cache_read_input_tokens` | `cached_input_tokens` | `cache_read_tokens` |
+| Output | `output_tokens` | `output_tokens` | `output_tokens` (includes thinking) |
+| On resume, totals are | for this call only | **cumulative for the thread**: subtract the earlier total | per-step figures are for this call; `result.usage` is **cumulative** |
+
+Consequences for the build:
+
+- Stdin must be closed (`/dev/null`) for all three, or Claude and Codex wait on it.
+- Live cap enforcement is possible for Claude and Antigravity. Codex reports
+  usage only when its turn ends, so a Codex job is bounded by the time limit
+  and counted afterwards.
+- A bare "say ok" costs roughly 29k tokens on Claude (17k fresh), 15k on Codex
+  (3k fresh) and 10k on Antigravity (all fresh): each worker pays its tool's
+  start-up prompt. The 300k `low` ceiling therefore holds roughly a dozen jobs.
 
 ## Approaches considered
 
