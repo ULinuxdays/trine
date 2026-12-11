@@ -1,0 +1,363 @@
+"""The stdio MCP server (`trio mcp`): newline-delimited JSON-RPC 2.0, eight tools over Jobs.
+
+Every message comes from an AI agent and is untrusted. All policy lives in Jobs; this
+module only checks arguments against each tool's inputSchema, calls Jobs and the store,
+and turns the results into text.
+"""
+import json
+import math
+import sqlite3
+import sys
+
+from . import __version__
+from .config import TIERS, ConfigError, load_config, parse_tokens
+from .context import worker_context
+from .jobs import Jobs, TrioError, usage_line
+from .team import role_sheet
+
+PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+RESULT_LIMIT = 12000
+BOARD_LIMIT = 4000
+BOARD_IN_WAIT = 5
+MAX_WAIT_JOBS = 20
+
+PARSE_ERROR, INVALID_REQUEST, NO_METHOD, INVALID_PARAMS, INTERNAL = (
+    -32700, -32600, -32601, -32602, -32603)
+
+
+class ArgError(Exception):
+    pass
+
+
+# -- the tool table
+
+def _name(desc):
+    return {"type": "string", "minLength": 1, "description": desc}
+
+
+def _text(desc, **extra):
+    return {"type": "string", "description": desc, **extra}
+
+
+def _number(desc):
+    return {"type": "number", "minimum": 0, "description": desc}
+
+
+def _tool(name, description, required=(), **properties):
+    return {"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": properties,
+                            "required": list(required), "additionalProperties": False}}
+
+
+_RUN_OPT = "Run id such as r1; defaults to the run this agent is working in."
+
+TOOLS = [
+    _tool("team_start",
+          "Start a trio team run and get the role sheet that says what to do next.", ["mode"],
+          mode=_name("Team mode from the config, such as lead, council, relay or pair."),
+          spend=_text("Spend level that sets tiers, limits and the token ceiling.",
+                      minLength=1, default="low"),
+          task=_text("The overall task the team is working on."),
+          cap={"type": ["integer", "string"],
+               "description": "Token ceiling for the run, such as 500000 or \"500k\"; "
+                              "0 means none."},
+          manager=_name("Tool that manages the run: claude, codex or antigravity."),
+          workers={"type": "array", "items": {"type": "string", "minLength": 1},
+                   "description": "Worker tools, such as [\"codex\", \"antigravity\"]."},
+          cwd=_name("Working folder for the run's jobs; defaults to this server's folder.")),
+    _tool("delegate", "Hand a job to another tool in a run; returns its job id at once.",
+          ["run", "tool", "task"],
+          run=_name("Run id such as r1, from team_start."),
+          tool=_name("Tool to do the job: claude, codex or antigravity."),
+          task=_text("Everything the tool needs to know to do the job."),
+          role={"type": "string", "enum": ["worker", "checker"], "default": "worker",
+                "description": "worker does the work; checker reviews it read-only."},
+          tier={"type": "string", "enum": list(TIERS),
+                "description": "Effort tier; lowered to the run's limit for the role."},
+          read_only={"type": "boolean",
+                     "description": "True to forbid a worker from changing files."}),
+    _tool("wait", "Wait for jobs to finish and get their answers and the newest board messages.",
+          ["jobs"],
+          jobs={"type": "array", "items": {"type": "string", "minLength": 1},
+                "minItems": 1, "maxItems": MAX_WAIT_JOBS,
+                "description": "Job ids to wait for, such as [\"j1\", \"j2\"]."},
+          seconds=_number("Most seconds to wait; capped at the configured wait time.")),
+    _tool("reply", "Send a follow-up message to a finished job's session as a new job.",
+          ["job", "message"],
+          job=_name("Job id such as j1 whose session to continue."),
+          message=_text("The follow-up, such as fixes to make or questions to answer.")),
+    _tool("board_post", "Post a short message on the run's shared board.", ["body"],
+          body=_text("The message, at most 4000 characters.", maxLength=BOARD_LIMIT),
+          run=_name(_RUN_OPT),
+          to=_text("Who the message is for, such as codex; omit for everyone.")),
+    _tool("board_read", "Read the run's shared board, oldest message first.",
+          run=_name(_RUN_OPT),
+          since=_number("Only messages with an id above this number.")),
+    _tool("status", "Show runs, their jobs and token usage; the newest five runs if no run "
+                    "is given or known.",
+          run=_name(_RUN_OPT)),
+    _tool("cancel", "Cancel a job that is queued or running.", ["job"],
+          job=_name("Job id such as j1.")),
+]
+_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
+
+
+# -- argument checking, driven by the schemas above
+
+_TYPES = {
+    "string": ("a string", lambda v: isinstance(v, str)),
+    "integer": ("an integer", lambda v: isinstance(v, int) and not isinstance(v, bool)),
+    "number": ("a number", lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+               and math.isfinite(v)),
+    "boolean": ("true or false", lambda v: isinstance(v, bool)),
+    "array": ("a list", lambda v: isinstance(v, list)),
+}
+
+
+def _check(name, value, schema):
+    def bad(what):
+        raise ArgError(f"argument '{name}' must be {what}")
+
+    types = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+    if not any(_TYPES[t][1](value) for t in types):
+        bad(" or ".join(_TYPES[t][0] for t in types))
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            bad("valid text")
+        if len(value) < schema.get("minLength", 0):
+            bad("a non-empty string")
+        if len(value) > schema.get("maxLength", len(value)):
+            bad(f"at most {schema['maxLength']} characters")
+    if "enum" in schema and value not in schema["enum"]:
+        bad("one of " + ", ".join(schema["enum"]))
+    if "minimum" in schema and value < schema["minimum"]:
+        bad(f"{schema['minimum']} or more")
+    if isinstance(value, list):
+        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
+            bad(f"a list of {schema.get('minItems', 0)} to {schema['maxItems']} items"
+                if "maxItems" in schema else "a non-empty list")
+        for item in value:
+            _check(name, item, schema["items"])
+
+
+def check_args(tool: str, args) -> dict:
+    """Validate `args` against the tool's inputSchema; return them with defaults filled in."""
+    if not isinstance(args, dict):
+        raise ArgError("arguments must be an object")
+    schema = _SCHEMAS[tool]
+    for name in args:
+        if name not in schema["properties"]:
+            raise ArgError(f"unknown argument '{name}' for {tool}; "
+                           f"use {', '.join(schema['properties'])}")
+    missing = [f"'{name}'" for name in schema["required"] if name not in args]
+    if missing:
+        raise ArgError(f"missing required argument{'s' if len(missing) > 1 else ''} "
+                       f"{', '.join(missing)} for {tool}")
+    out = {}
+    for name, prop in schema["properties"].items():
+        if name in args:
+            _check(name, args[name], prop)
+            out[name] = args[name]
+        elif "default" in prop:
+            out[name] = prop["default"]
+    return out
+
+
+# -- the tools
+
+def _compact(value) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _job_summary(job: dict) -> dict:
+    out = {"job": job["id"], **{k: job[k] for k in ("tool", "role", "tier", "cap")}}
+    if job.get("note"):
+        out["note"] = job["note"]
+    return out
+
+
+def _run_for(jobs, ctx, args) -> str:
+    run_id = args.get("run") or ctx.get("run")
+    if not run_id:
+        raise ArgError("a run is needed: pass 'run', such as r1")
+    if jobs.store.get_run(run_id) is None:
+        raise TrioError(f"no such run {run_id}")
+    return run_id
+
+
+def _board(messages: list) -> list:
+    return [{"id": m["id"], "sender": m["sender"], "to": m["recipient"], "body": m["body"]}
+            for m in messages]
+
+
+def team_start(jobs, ctx, a):
+    cap = parse_tokens(a["cap"]) if "cap" in a else None
+    run = jobs.start_run(a["mode"], a["spend"], cwd=a.get("cwd"), task=a.get("task", ""),
+                         caller=ctx.get("caller"), manager=a.get("manager"),
+                         workers=a.get("workers"), cap=cap)
+    return role_sheet(run)
+
+
+def delegate(jobs, ctx, a):
+    job = jobs.start(a["run"], a["tool"], a["task"], role=a["role"], tier=a.get("tier"),
+                     read_only=a.get("read_only"))
+    return _compact(_job_summary(job))
+
+
+def wait(jobs, ctx, a):
+    limit = jobs.config["wait_seconds"]
+    done = jobs.wait(a["jobs"], timeout=min(a.get("seconds", limit), limit))
+    entries = []
+    for job in done:
+        entry = {"job": job["id"], "tool": job["tool"], "status": job["status"],
+                 "tier": job["tier"], "used": jobs.counted(job)}
+        if job["result"]:
+            text = job["result"]
+            if len(text) > RESULT_LIMIT:
+                text = text[:RESULT_LIMIT] + f"… (truncated; full answer: trio log {job['id']})"
+            entry["text"] = text
+        if job["structured"] is not None:
+            entry["structured"] = job["structured"]
+        if job["error"]:
+            entry["error"] = job["error"]
+        entries.append(entry)
+    board = jobs.store.messages(done[0]["run_id"], limit=BOARD_IN_WAIT)
+    return _compact({"jobs": entries, "board": _board(board)})
+
+
+def reply(jobs, ctx, a):
+    return _compact(_job_summary(jobs.reply(a["job"], a["message"])))
+
+
+def board_post(jobs, ctx, a):
+    run_id = _run_for(jobs, ctx, a)
+    own = jobs.store.get_job(ctx["job"]) if ctx.get("job") else None
+    sender = f"{own['tool']}:{own['id']}" if own else (ctx.get("caller") or "user")
+    return f"posted #{jobs.store.post(run_id, sender, a['body'], recipient=a.get('to'))}"
+
+
+def board_read(jobs, ctx, a):
+    messages = jobs.store.messages(_run_for(jobs, ctx, a), since=a.get("since", 0))
+    return _compact({"messages": _board(messages)})
+
+
+def status(jobs, ctx, a):
+    data = jobs.status(a.get("run") or ctx.get("run"))
+    lines = [f"{r['id']}: {usage_line(r)}" for r in data["runs"]]
+    return "\n".join([_compact(data), *lines])
+
+
+def cancel(jobs, ctx, a):
+    job = jobs.cancel(a["job"])
+    return _compact({"job": job["id"], "status": job["status"]})
+
+
+_HANDLERS = {f.__name__: f for f in (team_start, delegate, wait, reply, board_post,
+                                     board_read, status, cancel)}
+
+
+def call_tool(name: str, args, jobs, ctx) -> dict:
+    try:
+        if name not in _HANDLERS:
+            raise ArgError(f"unknown tool '{name}'; use {', '.join(_HANDLERS)}")
+        text, is_error = _HANDLERS[name](jobs, ctx, check_args(name, args)), False
+    except (TrioError, ConfigError, ArgError) as e:
+        text, is_error = str(e), True
+    except Exception as e:   # an agent must never see a traceback; keep serving
+        text, is_error = f"internal error: {type(e).__name__}: {e}", True
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+# -- the protocol
+
+def _error(msg_id, code, message) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def handle(msg, jobs, ctx: dict) -> "dict | None":
+    if not isinstance(msg, dict):
+        return _error(None, INVALID_REQUEST, "a request must be a JSON object")
+    method = msg.get("method")
+    if "id" not in msg:
+        return None   # a notification (or a stray response): never answered
+    msg_id = msg["id"]
+    if not isinstance(method, str):
+        return _error(msg_id, INVALID_REQUEST, "a request needs a string 'method'")
+    params = msg.get("params")
+    if method == "initialize":
+        asked = params.get("protocolVersion") if isinstance(params, dict) else None
+        result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
+                  "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "trio", "version": __version__}}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    elif method == "tools/call":
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            return _error(msg_id, INVALID_PARAMS, "tools/call needs params with a string 'name'")
+        result = call_tool(params["name"], params.get("arguments", {}), jobs, ctx)
+    else:
+        return _error(msg_id, NO_METHOD, f"unknown method {method!r}")
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"number out of range: {text}")
+    return value
+
+
+def _reject_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _parse(line: bytes):
+    return json.loads(line.decode("utf-8"), parse_float=_finite,
+                      parse_constant=_reject_constant)
+
+
+class _Unavailable:
+    """Stands in for Jobs when it cannot be built (a broken config): every use of it
+    raises that error, so tool calls report it while the protocol keeps working."""
+
+    def __init__(self, error):
+        self._error = error
+
+    def __getattr__(self, name):
+        raise self._error
+
+
+def serve(stdin=None, stdout=None) -> None:
+    stdin = stdin or sys.stdin.buffer
+    stdout = stdout or sys.stdout.buffer
+    ctx = worker_context()
+    try:
+        jobs = Jobs(config=load_config(), depth=ctx["depth"])   # config first: no stray store
+    except (ConfigError, TrioError, OSError, sqlite3.Error) as e:
+        print(f"trio mcp: {e}", file=sys.stderr)
+        jobs = _Unavailable(e)
+    try:
+        for line in stdin:
+            if not line.strip():
+                continue
+            try:
+                msg = _parse(line)
+            except (ValueError, RecursionError):
+                out = _error(None, PARSE_ERROR, "not valid JSON")
+            else:
+                try:
+                    out = handle(msg, jobs, ctx)
+                except Exception as e:   # never a traceback on the protocol stream
+                    print(f"trio mcp: {type(e).__name__}: {e}", file=sys.stderr)
+                    msg_id = msg.get("id") if isinstance(msg, dict) else None
+                    out = _error(msg_id, INTERNAL, "internal error")
+            if out is not None:
+                stdout.write(json.dumps(out, separators=(",", ":")).encode("ascii") + b"\n")
+                stdout.flush()
+    finally:
+        if isinstance(jobs, Jobs):
+            jobs.store.close()
