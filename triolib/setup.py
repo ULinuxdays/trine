@@ -1,0 +1,251 @@
+"""`trio setup` and `trio doctor`: install trio into the three tools, and check it.
+
+This is the only part of trio that changes things outside its repo and state folder.
+Every path comes from the `home` argument or from `triolib.paths`; every external
+command runs without a shell, with stdin from /dev/null and a time limit, and a failure
+is one line of output, never a traceback.
+"""
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+from .config import DEFAULT_CONFIG_TOML, TOOLS, ConfigError, load_config
+from .paths import config_path, state_dir
+
+PYTHON = "/usr/bin/python3"
+TIMEOUT = 30
+REPO = Path(__file__).resolve().parent.parent
+SIGN_IN = {"claude": ["auth", "status"], "codex": ["login", "status"],
+           "antigravity": ["usage"]}
+
+
+def _bin(config: dict, tool: str) -> str:
+    return config["tools"][tool]["bin"]
+
+
+def register_commands(repo: Path, config: dict) -> list[list[str]]:
+    t = str(repo / "trio")
+    claude = json.dumps({"type": "stdio", "command": PYTHON, "args": [t, "mcp"],
+                         "env": {"TRIO_CALLER": "claude"}})
+    return [
+        [_bin(config, "claude"), "mcp", "add-json", "--scope", "user", "trio", claude],
+        [_bin(config, "codex"), "mcp", "add", "trio", "--env", "TRIO_CALLER=codex", "--",
+         PYTHON, t, "mcp"],
+        [_bin(config, "antigravity"), "mcp", "add", "--env", "TRIO_CALLER=antigravity",
+         "trio", PYTHON, t, "mcp"],
+    ]
+
+
+def unregister_commands(config: dict) -> list[list[str]]:
+    return [
+        [_bin(config, "claude"), "mcp", "remove", "--scope", "user", "trio"],
+        [_bin(config, "codex"), "mcp", "remove", "trio"],
+        [_bin(config, "antigravity"), "mcp", "remove", "trio"],
+    ]
+
+
+def skill_dirs(home: Path) -> dict[str, Path]:
+    return {
+        "claude": home / ".claude" / "skills" / "trio",
+        "codex": home / ".codex" / "skills" / "trio",
+        "antigravity": home / ".gemini" / "config" / "skills" / "trio",
+    }
+
+
+def _link(home: Path) -> Path:
+    return home / ".local" / "bin" / "trio"
+
+
+def _run(cmd: list[str]) -> tuple[bool, str]:
+    """Run one command; return (ok, stdout) or (False, a one-line reason)."""
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {TIMEOUT} seconds"
+    except OSError as e:
+        return False, e.strerror or str(e)
+    if p.returncode != 0:
+        lines = [x.strip() for x in p.stderr.splitlines() if x.strip()]
+        return False, lines[-1] if lines else f"exit code {p.returncode}"
+    return True, p.stdout
+
+
+def _load(out):
+    try:
+        return load_config()
+    except ConfigError as e:
+        out(f"✗ config: {e}")
+        return None
+
+
+def _found(config: dict) -> dict[str, bool]:
+    return {tool: shutil.which(_bin(config, tool)) is not None for tool in TOOLS}
+
+
+def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
+    if remove:
+        return _remove(home, out)
+    ok = True
+    path = config_path()
+    if path.exists():
+        out(f"✓ config: kept {path}")
+    else:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(DEFAULT_CONFIG_TOML)
+        except OSError as e:
+            out(f"✗ config: cannot write {path} ({e.strerror})")
+            return 1
+        out(f"✓ config: wrote the defaults to {path}")
+    config = _load(out)
+    if config is None:
+        return 1
+
+    found = _found(config)
+    for tool in TOOLS:
+        if not found[tool]:
+            out(f"✗ {tool}: {_bin(config, tool)} not found; skipped")
+            ok = False
+    unregister = dict(zip(TOOLS, unregister_commands(config)))
+    register = dict(zip(TOOLS, register_commands(repo, config)))
+    for tool in TOOLS:
+        if found[tool]:
+            _run(unregister[tool])   # nothing to remove is fine
+    for tool in TOOLS:
+        if not found[tool]:
+            continue
+        done, reason = _run(register[tool])
+        if done:
+            out(f"✓ {tool}: registered the trio MCP server with {_bin(config, tool)}")
+        else:
+            out(f"✗ {tool}: {reason}")
+            ok = False
+
+    source = repo / "skill" / "SKILL.md"
+    for tool, folder in skill_dirs(home).items():
+        if not found[tool]:
+            continue
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, folder / "SKILL.md")
+        except OSError as e:
+            out(f"✗ {tool}: cannot copy the skill to {folder} ({e.strerror})")
+            ok = False
+            continue
+        out(f"✓ {tool}: copied the skill to {folder / 'SKILL.md'}")
+
+    link, target = _link(home), repo / "trio"
+    if link.exists() and not link.is_symlink():
+        out(f"✗ link: {link} exists and is not a link; remove it yourself")
+        ok = False
+    else:
+        try:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(target)
+            out(f"✓ link: {link} → {target}")
+        except OSError as e:
+            out(f"✗ link: cannot link {link} ({e.strerror})")
+            ok = False
+    out("Run `trio doctor` to check the installation.")
+    return 0 if ok else 1
+
+
+def _remove(home: Path, out) -> int:
+    ok = True
+    config = _load(out)
+    if config is None:
+        return 1
+    found = _found(config)
+    for tool, cmd in zip(TOOLS, unregister_commands(config)):
+        if found[tool]:
+            _run(cmd)   # not registered is fine
+            out(f"✓ {tool}: asked {_bin(config, tool)} to remove the trio MCP server")
+        else:
+            out(f"✗ {tool}: {_bin(config, tool)} not found; remove its trio MCP server yourself")
+            ok = False
+
+    for tool, folder in skill_dirs(home).items():
+        skill = folder / "SKILL.md"
+        try:
+            if skill.is_file():
+                skill.unlink()
+                out(f"✓ {tool}: removed {skill}")
+            if folder.is_dir():
+                if any(folder.iterdir()):
+                    out(f"{tool}: left {folder}, which holds other files")
+                else:
+                    folder.rmdir()
+                    out(f"✓ {tool}: removed {folder}")
+        except OSError as e:
+            out(f"✗ {tool}: cannot remove the skill in {folder} ({e.strerror})")
+            ok = False
+
+    link = _link(home)
+    if link.is_symlink():
+        try:
+            link.unlink()
+            out(f"✓ link: removed {link}")
+        except OSError as e:
+            out(f"✗ link: cannot remove {link} ({e.strerror})")
+            ok = False
+    elif link.exists():
+        out(f"✗ link: {link} exists and is not a link; remove it yourself")
+        ok = False
+
+    out(f"Kept the config: {config_path()}")
+    out(f"Kept the state folder: {state_dir()}")
+    out("Delete them yourself if you no longer want them.")
+    return 0 if ok else 1
+
+
+def doctor(home: Path, out=print) -> int:
+    path = config_path()
+    out(f"config: {path}" + ("" if path.exists() else " (not written yet; defaults in use)"))
+    config = _load(out)
+    if config is None:
+        return 1
+    out(f"state: {state_dir()}")
+
+    ok = True
+
+    def check(tool, name, passed, detail=""):
+        nonlocal ok
+        ok = ok and passed
+        out(f"{'✓' if passed else '✗'} {tool} {name}" + (f": {detail}" if detail else ""))
+
+    found = _found(config)
+    for tool in TOOLS:
+        b = _bin(config, tool)
+        if not found[tool]:
+            check(tool, "found", False, f"{b} not found")
+            for name in ("version", "signed in", "trio registered", "skill installed"):
+                check(tool, name, False, "not checked")
+            continue
+        check(tool, "found", True, shutil.which(b))
+        done, text = _run([b, "--version"])
+        check(tool, "version", done, text.strip().splitlines()[0] if text.strip() else "")
+        done, text = _run([b] + SIGN_IN[tool])
+        check(tool, "signed in", done, "" if done else text)
+        done, text = _run([b, "mcp", "list"])
+        if done and "trio" not in text:
+            done, text = False, "run trio setup"
+        check(tool, "trio registered", done, "" if done else text)
+        skill = skill_dirs(home)[tool] / "SKILL.md"
+        check(tool, "skill installed", skill.is_file(), str(skill) if skill.is_file()
+              else f"{skill} missing; run trio setup")
+
+    link = _link(home)
+    if link.is_symlink():
+        target = Path(os.path.realpath(link))
+        where = "this repo" if target == REPO / "trio" else f"{target}, not this repo"
+        out(f"link: {link} → {where}")
+    elif link.exists():
+        out(f"link: {link} is not a link")
+    else:
+        out(f"link: {link} missing; run trio setup")
+    return 0 if ok else 1

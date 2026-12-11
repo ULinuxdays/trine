@@ -1,0 +1,364 @@
+import json
+import os
+import re
+from pathlib import Path
+
+from fake_env import isolate_fake_env
+from helpers import FAKES, TrioTestCase
+from triolib import mcp_server, setup as setup_mod
+from triolib.config import DEFAULT_CONFIG_TOML, DEFAULTS, fmt_tokens
+from triolib.runner import NOTES_MARKER
+from triolib.setup import PYTHON, doctor, register_commands, setup, skill_dirs, \
+    unregister_commands
+from triolib.team import RECIPES
+
+REPO = Path(__file__).resolve().parent.parent
+SKILL = REPO / "skill" / "SKILL.md"
+TOOL_ORDER = ("claude", "codex", "antigravity")
+
+
+class SetupTestCase(TrioTestCase):
+    """Every test runs with a temporary home and config, and a PATH holding only the
+    fakes, so a default `bin = "claude"` can never reach the real tool."""
+
+    def setUp(self):
+        super().setUp()
+        isolate_fake_env(self)
+        saved_path = os.environ.get("PATH")
+        self.addCleanup(os.environ.__setitem__, "PATH", saved_path)
+        os.environ["PATH"] = str(FAKES)
+        self.user_home = self.tmp / "user"
+        self.user_home.mkdir()
+        self.lines = []
+
+    def out(self, line=""):
+        self.lines.append(str(line))
+
+    def setup(self, **kw):
+        self.lines = []
+        return setup(REPO, self.user_home, out=self.out, **kw)
+
+    def doctor(self):
+        self.lines = []
+        return doctor(self.user_home, out=self.out)
+
+    def calls(self):
+        if not self.fake_log.exists():
+            return []
+        return [(e["tool"], e["argv"]) for e in map(json.loads,
+                                                     self.fake_log.read_text().splitlines())]
+
+    def write_bins(self, **over):
+        """A config whose bins are the fakes, except the tools named in `over`."""
+        bins = {"claude": FAKES / "claude", "codex": FAKES / "codex",
+                "antigravity": FAKES / "agy", **over}
+        self.config_file.write_text("".join(f'[tools.{t}]\nbin = "{b}"\n'
+                                            for t, b in bins.items()))
+
+    def link(self):
+        return self.user_home / ".local" / "bin" / "trio"
+
+    def skill_files(self):
+        return [d / "SKILL.md" for d in skill_dirs(self.user_home).values()]
+
+
+class CommandTests(SetupTestCase):
+    CONFIG = {"tools": {"claude": {"bin": "/b/claude"}, "codex": {"bin": "/b/codex"},
+                        "antigravity": {"bin": "/b/agy"}}}
+
+    def test_register_commands(self):
+        t = "/x/trio/trio"
+        self.assertEqual(PYTHON, "/usr/bin/python3")
+        self.assertEqual(register_commands(Path("/x/trio"), self.CONFIG), [
+            ["/b/claude", "mcp", "add-json", "--scope", "user", "trio",
+             json.dumps({"type": "stdio", "command": PYTHON, "args": [t, "mcp"],
+                         "env": {"TRIO_CALLER": "claude"}})],
+            ["/b/codex", "mcp", "add", "trio", "--env", "TRIO_CALLER=codex", "--",
+             PYTHON, t, "mcp"],
+            ["/b/agy", "mcp", "add", "--env", "TRIO_CALLER=antigravity", "trio",
+             PYTHON, t, "mcp"],
+        ])
+
+    def test_unregister_commands(self):
+        self.assertEqual(unregister_commands(self.CONFIG), [
+            ["/b/claude", "mcp", "remove", "--scope", "user", "trio"],
+            ["/b/codex", "mcp", "remove", "trio"],
+            ["/b/agy", "mcp", "remove", "trio"],
+        ])
+
+    def test_skill_dirs(self):
+        h = Path("/h")
+        self.assertEqual(skill_dirs(h), {
+            "claude": h / ".claude" / "skills" / "trio",
+            "codex": h / ".codex" / "skills" / "trio",
+            "antigravity": h / ".gemini" / "config" / "skills" / "trio",
+        })
+
+    def test_module_never_finds_home_itself(self):
+        source = Path(setup_mod.__file__).read_text()
+        self.assertNotIn("Path.home", source)
+        self.assertNotIn("expanduser", source)
+        self.assertNotIn("~", source)
+
+
+class SetupTests(SetupTestCase):
+    def expected_calls(self, config):
+        cmds = unregister_commands(config) + register_commands(REPO, config)
+        tools = list(TOOL_ORDER) * 2
+        return [(tool, cmd[1:]) for tool, cmd in zip(tools, cmds)]
+
+    def test_fresh_setup_with_default_config(self):
+        # No config file: setup writes the defaults, whose bins resolve to the fakes.
+        self.assertFalse(self.config_file.exists())
+        self.assertEqual(self.setup(), 0, self.lines)
+        self.assertEqual(self.config_file.read_text(), DEFAULT_CONFIG_TOML)
+        self.assertEqual(self.calls(), self.expected_calls(DEFAULTS))
+        for f in self.skill_files():
+            self.assertEqual(f.read_text(), SKILL.read_text())
+        self.assertTrue(self.link().is_symlink())
+        self.assertEqual(Path(os.readlink(self.link())), REPO / "trio")
+        self.assertTrue(all(line.startswith("✓ ") for line in self.lines if "✗" in line
+                            or "✓" in line))
+        self.assertFalse(any("✗" in line for line in self.lines))
+        self.assertTrue(any(str(self.config_file) in line for line in self.lines))
+        self.assertTrue(any(str(self.link()) in line for line in self.lines))
+
+    def test_setup_with_fake_bins(self):
+        self.write_config()
+        self.assertEqual(self.setup(), 0, self.lines)
+        from triolib.config import load_config
+        self.assertEqual(self.calls(), self.expected_calls(load_config()))
+
+    def test_config_never_overwritten(self):
+        self.assertEqual(self.setup(), 0, self.lines)
+        self.write_config(top_toml="job_share = 0.5")
+        edited = self.config_file.read_text()
+        self.assertEqual(self.setup(), 0, self.lines)
+        self.assertEqual(self.config_file.read_text(), edited)
+
+    def test_stale_link_is_replaced(self):
+        self.write_config()
+        self.link().parent.mkdir(parents=True)
+        self.link().symlink_to(self.tmp / "gone")
+        self.assertEqual(self.setup(), 0, self.lines)
+        self.assertEqual(Path(os.readlink(self.link())), REPO / "trio")
+
+    def test_file_at_link_path_is_left(self):
+        self.write_config()
+        self.link().parent.mkdir(parents=True)
+        self.link().write_text("mine")
+        self.assertEqual(self.setup(), 1)
+        self.assertEqual(self.link().read_text(), "mine")
+        self.assertIn(f"✗ link: {self.link()} exists and is not a link; remove it yourself",
+                      self.lines)
+        for f in self.skill_files():
+            self.assertTrue(f.exists())
+
+    def test_missing_bin_skips_that_tool(self):
+        self.write_bins(codex="/nonexistent/codex")
+        self.assertEqual(self.setup(), 1)
+        self.assertIn("✗ codex: /nonexistent/codex not found; skipped", self.lines)
+        self.assertEqual({tool for tool, _ in self.calls()}, {"claude", "antigravity"})
+        dirs = skill_dirs(self.user_home)
+        self.assertFalse(dirs["codex"].exists())
+        self.assertTrue((dirs["claude"] / "SKILL.md").exists())
+        self.assertTrue((dirs["antigravity"] / "SKILL.md").exists())
+        self.assertTrue(self.link().is_symlink())
+
+    def test_failing_register_reports_stderr(self):
+        self.write_config()
+        os.environ.update(FAKE_EXIT="1", FAKE_STDERR="not signed in")
+        self.assertEqual(self.setup(), 1)
+        for tool in TOOL_ORDER:
+            self.assertIn(f"✗ {tool}: not signed in", self.lines)
+        self.assertEqual(len(self.calls()), 6)   # unregister failures are ignored
+
+    def test_failing_register_without_stderr(self):
+        self.write_bins(codex="/bin/false")
+        self.assertEqual(self.setup(), 1)
+        self.assertIn("✗ codex: exit code 1", self.lines)
+        self.assertFalse(any(line.startswith("✗ claude") for line in self.lines))
+
+    def test_hung_command_times_out(self):
+        slow = self.tmp / "slow"
+        slow.write_text("#!/bin/sh\nexec /usr/bin/sleep 10\n")
+        slow.chmod(0o755)
+        self.write_bins(codex=slow)
+        saved = setup_mod.TIMEOUT
+        self.addCleanup(setattr, setup_mod, "TIMEOUT", saved)
+        setup_mod.TIMEOUT = 0.5
+        self.assertEqual(self.setup(), 1)
+        self.assertIn("✗ codex: timed out after 0.5 seconds", self.lines)
+
+    def test_broken_config_stops_setup(self):
+        self.config_file.write_text("not toml [")
+        self.assertEqual(self.setup(), 1)
+        self.assertTrue(self.lines[-1].startswith("✗ config: "))
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.link().is_symlink())
+
+
+class RemoveTests(SetupTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_config()
+        self.assertEqual(self.setup(), 0, self.lines)
+        self.fake_log.unlink()
+
+    def test_remove(self):
+        state = Path(os.environ["TRIO_HOME"])
+        self.assertEqual(self.setup(remove=True), 0, self.lines)
+        from triolib.config import load_config
+        cmds = unregister_commands(load_config())
+        self.assertEqual(self.calls(), [(t, c[1:]) for t, c in zip(TOOL_ORDER, cmds)])
+        for d in skill_dirs(self.user_home).values():
+            self.assertFalse(d.exists())
+        self.assertFalse(self.link().is_symlink())
+        self.assertTrue(self.config_file.exists())
+        self.assertTrue(any(str(self.config_file) in line for line in self.lines))
+        self.assertTrue(any(str(state) in line for line in self.lines))
+
+    def test_remove_keeps_other_files_in_skill_folder(self):
+        extra = skill_dirs(self.user_home)["codex"] / "notes.txt"
+        extra.write_text("mine")
+        self.assertEqual(self.setup(remove=True), 0, self.lines)
+        self.assertTrue(extra.exists())
+        self.assertFalse((extra.parent / "SKILL.md").exists())
+        self.assertTrue(any(str(extra.parent) in line and "✓" not in line
+                            for line in self.lines))
+
+    def test_remove_leaves_a_file_at_link_path(self):
+        self.link().unlink()
+        self.link().write_text("mine")
+        self.assertEqual(self.setup(remove=True), 1)
+        self.assertEqual(self.link().read_text(), "mine")
+        self.assertIn(f"✗ link: {self.link()} exists and is not a link; remove it yourself",
+                      self.lines)
+
+    def test_remove_ignores_unregister_failures(self):
+        os.environ.update(FAKE_EXIT="1", FAKE_STDERR="no such server")
+        self.assertEqual(self.setup(remove=True), 0, self.lines)
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_remove_twice(self):
+        self.assertEqual(self.setup(remove=True), 0, self.lines)
+        self.assertEqual(self.setup(remove=True), 0, self.lines)
+
+
+class DoctorTests(SetupTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_config()
+
+    def ticks(self):
+        return [line for line in self.lines if line.startswith("✓ ")]
+
+    def crosses(self):
+        return [line for line in self.lines if line.startswith("✗ ")]
+
+    def test_all_good_after_setup(self):
+        self.assertEqual(self.setup(), 0, self.lines)
+        os.environ["FAKE_MCP_LIST"] = "1"
+        self.fake_log.unlink()
+        self.assertEqual(self.doctor(), 0, self.lines)
+        self.assertEqual(len(self.ticks()), 15, self.lines)
+        self.assertEqual(self.crosses(), [])
+        checks = ["found", "version", "signed in", "trio registered", "skill installed"]
+        expected = [f"✓ {tool} {check}" for tool in TOOL_ORDER for check in checks]
+        self.assertEqual([re.sub(r":.*", "", line) for line in self.ticks()], expected)
+        self.assertEqual(self.calls(), [
+            ("claude", ["--version"]), ("claude", ["auth", "status"]), ("claude", ["mcp", "list"]),
+            ("codex", ["--version"]), ("codex", ["login", "status"]), ("codex", ["mcp", "list"]),
+            ("antigravity", ["--version"]), ("antigravity", ["usage"]),
+            ("antigravity", ["mcp", "list"])])
+        info = [line for line in self.lines if line not in self.ticks()]
+        self.assertTrue(any(str(self.config_file) in line for line in info))
+        self.assertTrue(any(os.environ["TRIO_HOME"] in line for line in info))
+        self.assertTrue(any(str(self.link()) in line and "this repo" in line for line in info))
+
+    def test_missing_tool(self):
+        self.assertEqual(self.setup(), 0, self.lines)
+        self.write_bins(codex="/nonexistent")
+        os.environ["FAKE_MCP_LIST"] = "1"
+        self.fake_log.unlink()
+        self.assertEqual(self.doctor(), 1)
+        self.assertTrue(any(line.startswith("✗ codex found") for line in self.lines))
+        self.assertEqual(len([x for x in self.crosses() if x.startswith("✗ codex ")]), 5)
+        self.assertEqual(len(self.ticks()), 10)
+        self.assertNotIn("codex", {tool for tool, _ in self.calls()})
+
+    def test_before_setup(self):
+        self.assertEqual(self.doctor(), 1)
+        for tool in TOOL_ORDER:
+            self.assertTrue(any(line.startswith(f"✗ {tool} trio registered")
+                                for line in self.lines))
+            self.assertTrue(any(line.startswith(f"✗ {tool} skill installed")
+                                for line in self.lines))
+        self.assertEqual(len(self.ticks()), 9)
+        self.assertTrue(any(str(self.link()) in line and "✓" not in line and "✗" not in line
+                            for line in self.lines))
+
+    def test_failing_checks(self):
+        os.environ.update(FAKE_EXIT="1", FAKE_STDERR="not signed in")
+        self.assertEqual(self.doctor(), 1)
+        self.assertEqual(len(self.crosses()), 12)   # all but found
+        self.assertTrue(any(line.startswith("✗ claude signed in") and "not signed in" in line
+                            for line in self.lines))
+
+    def test_broken_config(self):
+        self.config_file.write_text("not toml [")
+        self.assertEqual(self.doctor(), 1)
+        self.assertTrue(any(line.startswith("✗ config: ") for line in self.lines))
+        self.assertEqual(self.calls(), [])
+
+
+class SkillTests(SetupTestCase):
+    def setUp(self):
+        super().setUp()
+        self.text = SKILL.read_text()
+
+    def table_rows(self):
+        return [[c.strip() for c in line.strip().strip("|").split("|")]
+                for line in self.text.splitlines() if line.startswith("|")]
+
+    def test_frontmatter(self):
+        self.assertTrue(self.text.startswith("---\nname: trio\n"))
+        front = self.text.split("---\n")[1]
+        self.assertRegex(front, r"(?m)^description: .*\S")
+
+    def test_short(self):
+        self.assertLess(len(self.text.splitlines()), 120)
+
+    def test_names_modes_and_marker(self):
+        for name in [t["name"] for t in mcp_server.TOOLS] + list(RECIPES):
+            self.assertIn(name, self.text)
+        self.assertIn(NOTES_MARKER, self.text)
+
+    def test_tool_table_matches_server(self):
+        names = [row[0].strip("`") for row in self.table_rows()
+                 if len(row) == 2 and row[0].startswith("`")]
+        self.assertEqual(names, [t["name"] for t in mcp_server.TOOLS])
+
+    def test_spend_table_matches_defaults(self):
+        rows = {row[0].strip("`"): row for row in self.table_rows()}
+        for level, s in DEFAULTS["spend"].items():
+            n = s["subagents"]
+            subagents = "any" if n < 0 else "none" if n == 0 else f"up to {n}"
+            ceiling = fmt_tokens(s["ceiling"]) if s["ceiling"] else "none"
+            expected = [level, s["manager"], s["worker"], subagents,
+                        str(s["review_rounds"]), str(s["parallel"]), ceiling]
+            self.assertEqual([c.strip("`") for c in rows[level]], expected)
+
+    def test_recipes_match_team(self):
+        for flow, recipe in RECIPES.items():
+            for step in recipe.splitlines():
+                self.assertIn(step[3:], self.text, f"{flow}: {step}")
+
+
+class ReadmeTests(SetupTestCase):
+    def test_readme(self):
+        text = (REPO / "README.md").read_text()
+        self.assertLess(len(text.splitlines()), 90)
+        for word in ("./trio setup", "trio doctor", "trio setup --remove", "trio run",
+                     "trio status", "trio log", "trio stop", "trio cap"):
+            self.assertIn(word, text)

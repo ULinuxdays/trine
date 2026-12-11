@@ -1,0 +1,81 @@
+# trio
+
+trio lets three AI coding tools, Claude Code (`claude`), Codex (`codex`) and Antigravity
+(`agy`), hand work to each other. You pick a mode for how they work together and a spend
+level for how hard they work, and trio meters their tokens against a ceiling.
+
+It needs Python 3 (standard library only) and at least one of the three tools, signed in.
+
+## Install
+
+```
+./trio setup     # registers trio in each tool, installs the skill, links ~/.local/bin/trio
+trio doctor      # checks each tool: found, version, signed in, trio registered, skill installed
+```
+
+`setup` writes a default config to `~/.config/trio/config.toml` if there is none (it never
+overwrites yours) and prints every change it makes. State and logs live in
+`~/.local/state/trio`.
+
+## From the terminal
+
+```
+trio run --mode lead "add dark mode to the settings page"
+trio run --mode council --spend medium "should we move the cache to sqlite?"
+trio run --mode relay "add retries to the HTTP client"
+trio run --mode pair --cap 200k "fix the failing date test"
+trio status            # the newest five runs; trio status r7 for one run
+trio log j3            # a job's full answer
+trio stop r7           # stop a run; trio stop j3 cancels one job
+trio cap r7 2M         # raise a stopped run's ceiling (0 for none)
+```
+
+`--manager` and `--workers codex,agy` choose who plays what; `--cwd` sets the folder.
+
+## From inside Claude Code, Codex or Antigravity
+
+Say it in plain words, for example:
+
+> use trio, lead mode, low spend: add dark mode to the settings page
+
+The agent you are talking to becomes the manager. It starts a run, hands jobs to the
+other tools, reviews their work, and ends by telling you the run's usage.
+
+## Modes
+
+| Mode | Shape | Good for |
+|---|---|---|
+| `lead` | One manager plans, hands out and reviews; two workers build | Building things |
+| `council` | All three answer, read each other's answers, revise; one merged answer | Decisions, designs, stubborn bugs |
+| `relay` | Plan, build, check, each by a different tool | Changes that need a check |
+| `pair` | One does, one checks | Cheapest collaboration |
+
+Add your own under `[modes.<name>]` in the config.
+
+## Spend levels
+
+| Spend | Manager effort | Worker effort | Worker subagents | Review rounds | Jobs at once | Ceiling |
+|---|---|---|---|---|---|---|
+| `low` | medium | low | none | 1 | 2 | 300k tokens |
+| `medium` | high | low | up to 2 | 2 | 2 | 1M |
+| `high` | xhigh | medium | up to 4 | 3 | 3 | 3M |
+| `max` | max | high | any | 5 | 3 | none |
+
+The ceiling counts fresh input plus output tokens. Edit the levels in the config.
+
+## Known limits
+
+- Inside a tool, the manager's own tokens are not metered or controlled by trio: only the
+  jobs it hands out are. Its effort level is whatever you set in that tool.
+- All workers share the working folder. trio asks the manager to give them separate
+  files, but does not enforce it.
+- A job over its budget is stopped only as promptly as its tool reports usage.
+
+## Uninstall
+
+```
+trio setup --remove
+```
+
+This removes the registrations, the skill files and the link. It leaves the config and
+the state folder and prints where they are.

@@ -3,7 +3,8 @@
 Run as `fake_tool.py <tool> <args...>`. Driven entirely by the environment:
 FAKE_FIXTURE replays a recorded file; otherwise a reply is synthesized from
 FAKE_REPLIES in the tool's own event shapes. FAKE_DELAY, FAKE_EXIT,
-FAKE_STDERR and FAKE_MCP_LIST tune the call. FAKE_GRANDCHILD=<seconds> first
+FAKE_STDERR and FAKE_MCP_LIST tune the call; management commands (mcp, auth,
+login, usage, --version) honour FAKE_EXIT and FAKE_STDERR too. FAKE_GRANDCHILD=<seconds> first
 starts a detached child (own session) that inherits stdout and sleeps that long. Every call is logged to FAKE_LOG.
 """
 import json
@@ -94,14 +95,14 @@ EVENTS = {"claude": claude_events, "codex": codex_events,
 
 def main(tool, args):
     log_call(tool, args)
-    if args and args[0] in MANAGEMENT:
-        if os.environ.get("FAKE_MCP_LIST"):
-            print("trio")
-        return 0
-
     if os.environ.get("FAKE_STDERR"):
         sys.stderr.write(os.environ["FAKE_STDERR"] + "\n")
         sys.stderr.flush()
+
+    if args and args[0] in MANAGEMENT:
+        if os.environ.get("FAKE_MCP_LIST"):
+            print("trio")
+        return int(os.environ.get("FAKE_EXIT") or 0)
 
     fixture = os.environ.get("FAKE_FIXTURE")
     if fixture:
