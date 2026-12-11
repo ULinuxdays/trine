@@ -55,6 +55,12 @@ class SetupTestCase(TrioTestCase):
         self.config_file.write_text("".join(f'[tools.{t}]\nbin = "{b}"\n'
                                             for t, b in bins.items()))
 
+    def script(self, name, body):
+        path = self.tmp / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return path
+
     def link(self):
         return self.user_home / ".local" / "bin" / "trio"
 
@@ -190,6 +196,50 @@ class SetupTests(SetupTestCase):
         self.assertEqual(self.setup(), 1)
         self.assertIn("✗ codex: timed out after 0.5 seconds", self.lines)
 
+    def test_non_utf8_output_is_one_line(self):
+        self.write_bins(codex=self.script("odd", "printf 'bad \\377\\n' >&2\nexit 1\n"))
+        self.assertEqual(self.setup(), 1)
+        self.assertIn("✗ codex: bad \ufffd", self.lines)
+
+    def test_linked_skill_folder_is_left_alone(self):
+        self.write_config()
+        dev = self.tmp / "dev-skill"
+        dev.mkdir()
+        (dev / "SKILL.md").write_text("dev copy")
+        folder = skill_dirs(self.user_home)["codex"]
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(dev)
+        self.assertEqual(self.setup(), 1)
+        self.assertEqual((dev / "SKILL.md").read_text(), "dev copy")
+        self.assertIn(f"✗ codex: skill folder {folder} is a link; left alone", self.lines)
+        self.assertTrue((skill_dirs(self.user_home)["claude"] / "SKILL.md").exists())
+        self.assertFalse(any("None" in line for line in self.lines))
+
+    def test_config_link_to_a_file_is_kept(self):
+        real = self.tmp / "real.toml"
+        self.write_config()
+        self.config_file.rename(real)
+        self.config_file.symlink_to(real)
+        before = real.read_text()
+        self.assertEqual(self.setup(), 0, self.lines)
+        self.assertTrue(self.config_file.is_symlink())
+        self.assertEqual(real.read_text(), before)
+
+    def test_dangling_config_link_is_not_written_through(self):
+        target = self.tmp / "elsewhere" / "config.toml"
+        self.config_file.symlink_to(target)
+        self.assertEqual(self.setup(), 1)
+        self.assertEqual(self.lines[-1],
+                         f"✗ config: {self.config_file} is a dangling link; fix or remove it")
+        self.assertFalse(target.exists())
+        self.assertFalse(target.parent.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_error_without_message_is_described(self):
+        self.assertEqual(setup_mod._why(OSError()), "OSError")
+        self.assertEqual(setup_mod._why(OSError(2, "No such file")), "No such file")
+        self.assertEqual(setup_mod._why(OSError("same file")), "same file")
+
     def test_broken_config_stops_setup(self):
         self.config_file.write_text("not toml [")
         self.assertEqual(self.setup(), 1)
@@ -239,6 +289,17 @@ class RemoveTests(SetupTestCase):
         os.environ.update(FAKE_EXIT="1", FAKE_STDERR="no such server")
         self.assertEqual(self.setup(remove=True), 0, self.lines)
         self.assertEqual(len(self.calls()), 3)
+
+    def test_remove_leaves_a_linked_skill_folder(self):
+        folder = skill_dirs(self.user_home)["codex"]
+        dev = self.tmp / "dev-skill"
+        folder.rename(dev)
+        folder.symlink_to(dev)
+        self.assertEqual(self.setup(remove=True), 1)
+        self.assertTrue(folder.is_symlink())
+        self.assertTrue((dev / "SKILL.md").exists())
+        self.assertIn(f"✗ codex: skill folder {folder} is a link; left alone", self.lines)
+        self.assertFalse(skill_dirs(self.user_home)["claude"].exists())
 
     def test_remove_twice(self):
         self.assertEqual(self.setup(remove=True), 0, self.lines)
@@ -304,6 +365,11 @@ class DoctorTests(SetupTestCase):
         self.assertEqual(len(self.crosses()), 12)   # all but found
         self.assertTrue(any(line.startswith("✗ claude signed in") and "not signed in" in line
                             for line in self.lines))
+
+    def test_non_utf8_version(self):
+        self.write_bins(codex=self.script("odd", "printf 'v1 \\377\\n'\n"))
+        self.assertEqual(self.doctor(), 1)
+        self.assertIn("✓ codex version: v1 \ufffd", self.lines)
 
     def test_broken_config(self):
         self.config_file.write_text("not toml [")

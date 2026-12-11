@@ -62,15 +62,28 @@ def _run(cmd: list[str]) -> tuple[bool, str]:
     """Run one command; return (ok, stdout) or (False, a one-line reason)."""
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=TIMEOUT)
+                           encoding="utf-8", errors="replace", timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"timed out after {TIMEOUT} seconds"
     except OSError as e:
-        return False, e.strerror or str(e)
+        return False, _why(e)
     if p.returncode != 0:
         lines = [x.strip() for x in p.stderr.splitlines() if x.strip()]
         return False, lines[-1] if lines else f"exit code {p.returncode}"
     return True, p.stdout
+
+
+def _why(e: OSError) -> str:
+    """A short reason for an OS error, never "None" or empty."""
+    return e.strerror or str(e) or type(e).__name__
+
+
+def _linked_skill(tool: str, folder: Path, out) -> bool:
+    """Never write into or delete through a skill folder that is a link."""
+    if folder.is_symlink():
+        out(f"✗ {tool}: skill folder {folder} is a link; left alone")
+        return True
+    return False
 
 
 def _load(out):
@@ -90,6 +103,9 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
         return _remove(home, out)
     ok = True
     path = config_path()
+    if path.is_symlink() and not path.exists():
+        out(f"✗ config: {path} is a dangling link; fix or remove it")
+        return 1
     if path.exists():
         out(f"✓ config: kept {path}")
     else:
@@ -97,7 +113,7 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(DEFAULT_CONFIG_TOML)
         except OSError as e:
-            out(f"✗ config: cannot write {path} ({e.strerror})")
+            out(f"✗ config: cannot write {path} ({_why(e)})")
             return 1
         out(f"✓ config: wrote the defaults to {path}")
     config = _load(out)
@@ -128,11 +144,14 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
     for tool, folder in skill_dirs(home).items():
         if not found[tool]:
             continue
+        if _linked_skill(tool, folder, out):
+            ok = False
+            continue
         try:
             folder.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, folder / "SKILL.md")
         except OSError as e:
-            out(f"✗ {tool}: cannot copy the skill to {folder} ({e.strerror})")
+            out(f"✗ {tool}: cannot copy the skill to {folder} ({_why(e)})")
             ok = False
             continue
         out(f"✓ {tool}: copied the skill to {folder / 'SKILL.md'}")
@@ -149,7 +168,7 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
             link.symlink_to(target)
             out(f"✓ link: {link} → {target}")
         except OSError as e:
-            out(f"✗ link: cannot link {link} ({e.strerror})")
+            out(f"✗ link: cannot link {link} ({_why(e)})")
             ok = False
     out("Run `trio doctor` to check the installation.")
     return 0 if ok else 1
@@ -170,6 +189,9 @@ def _remove(home: Path, out) -> int:
             ok = False
 
     for tool, folder in skill_dirs(home).items():
+        if _linked_skill(tool, folder, out):
+            ok = False
+            continue
         skill = folder / "SKILL.md"
         try:
             if skill.is_file():
@@ -182,7 +204,7 @@ def _remove(home: Path, out) -> int:
                     folder.rmdir()
                     out(f"✓ {tool}: removed {folder}")
         except OSError as e:
-            out(f"✗ {tool}: cannot remove the skill in {folder} ({e.strerror})")
+            out(f"✗ {tool}: cannot remove the skill in {folder} ({_why(e)})")
             ok = False
 
     link = _link(home)
@@ -191,7 +213,7 @@ def _remove(home: Path, out) -> int:
             link.unlink()
             out(f"✓ link: removed {link}")
         except OSError as e:
-            out(f"✗ link: cannot remove {link} ({e.strerror})")
+            out(f"✗ link: cannot remove {link} ({_why(e)})")
             ok = False
     elif link.exists():
         out(f"✗ link: {link} exists and is not a link; remove it yourself")
