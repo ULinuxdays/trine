@@ -1,0 +1,269 @@
+"""The one gate through which jobs are started, replied to, waited on, cancelled or counted."""
+import os
+import signal
+import time
+
+from . import team
+from .config import TIERS, TOOLS, canonical_tool, fmt_tokens, load_config, parse_tokens
+from .context import is_runner
+from .runner import spawn_runner
+from .store import ACTIVE, TERMINAL, Store
+from .usage import Usage
+
+MAX_PROMPT_BYTES = 100_000
+BOARD_LINES = 20
+ROLES = ("manager", "checker", "worker")
+FOLLOW_UP = "Follow-up from the agent that briefed you:\n"
+_STATUS_HIDDEN = ("prompt", "result", "structured", "schema")
+
+
+class TrioError(Exception):
+    pass
+
+
+class Jobs:
+    def __init__(self, store=None, config=None, spawn=spawn_runner, depth=0):
+        self.store = store or Store()
+        self.config = config or load_config()
+        self.spawn = spawn
+        self.depth = depth
+
+    # -- counting
+
+    def counted(self, job: dict) -> int:
+        weight = self.config["weights"].get(job["tool"], 1.0)
+        return round(weight * job["usage"].counted())
+
+    def _used(self, jobs: list) -> int:
+        return sum(self.counted(j) for j in jobs)
+
+    # -- runs
+
+    def start_run(self, mode, spend="low", cwd=None, task="", caller=None, manager=None,
+                  workers=None, cap=None) -> dict:
+        self._refuse_workers()
+        fields = team.run_fields(self.config, mode, spend, caller=caller, manager=manager,
+                                 workers=workers, cap=cap)
+        cwd = os.path.abspath(cwd or os.getcwd())
+        return self.store.create_run(cwd=cwd, task=task, **fields)
+
+    def stop_run(self, run_id) -> dict:
+        self._get_run(run_id)
+        self.store.update_run(run_id, status="stopped")   # first, so no new job slips in
+        for job in self.store.list_jobs(run_id):
+            if job["status"] in ACTIVE:
+                self.cancel(job["id"])
+        return self.store.get_run(run_id)
+
+    def set_cap(self, run_id, tokens: int) -> dict:
+        run = self._get_run(run_id)
+        tokens = parse_tokens(tokens)
+        if tokens < 0:
+            raise TrioError(f"cap must be 0 (no ceiling) or more tokens, not {tokens}")
+        fields = {"ceiling": tokens}
+        if run["status"] == "stopped":
+            fields["status"] = "active"
+        self.store.update_run(run_id, **fields)
+        return self.store.get_run(run_id)
+
+    # -- jobs
+
+    def start(self, run_id, tool, task, role="worker", tier=None, read_only=None,
+              schema=None) -> dict:
+        self._refuse_workers()
+        tool = canonical_tool(tool)
+        if role not in ROLES:
+            raise TrioError(f"unknown role '{role}'; use manager, checker or worker")
+        if tier is not None and tier not in TIERS:
+            raise TrioError(f"unknown tier '{tier}'; use {', '.join(TIERS)}")
+        note = None
+
+        def fields(run, cap):
+            nonlocal note
+            limit = run["worker_tier"] if role == "worker" else run["manager_tier"]
+            chosen = tier or limit
+            if TIERS.index(chosen) > TIERS.index(limit):
+                note = f"tier {chosen} is above the {role} limit for run {run_id}; using {limit}"
+                chosen = limit
+            ro = bool(read_only) if role == "worker" else True
+            board = self.store.messages(run_id, limit=BOARD_LINES)
+            return dict(tool=tool, role=role, tier=chosen, read_only=ro, schema=schema,
+                        prompt=team.brief(run, role, task, cap, board, read_only=ro))
+
+        job = self._launch(run_id, task, fields)
+        if note:
+            job["note"] = note
+        return job
+
+    def reply(self, job_id, message, schema=None) -> dict:
+        self._refuse_workers()
+        named = self._get_job(job_id)
+        last = named
+
+        def check():
+            nonlocal last
+            last = self._newest_in_session(named)
+            if last["status"] in ACTIVE:
+                raise TrioError(f"job {last['id']} is still {last['status']}; wait for it first")
+            if not last["session_id"]:
+                raise TrioError(f"job {last['id']} has no session to continue")
+
+        def fields(run, cap):
+            return dict(tool=last["tool"], role=last["role"], tier=last["tier"],
+                        read_only=last["read_only"], session_id=last["session_id"],
+                        parent=last["id"], schema=schema, prompt=FOLLOW_UP + message)
+
+        return self._launch(named["run_id"], message, fields, check)
+
+    def _newest_in_session(self, job: dict) -> dict:
+        if not job["session_id"]:
+            return self.store.get_job(job["id"])
+        same = [j for j in self.store.list_jobs(job["run_id"])
+                if j["tool"] == job["tool"] and j["session_id"] == job["session_id"]]
+        return same[-1]
+
+    def _launch(self, run_id, text, fields, check=None) -> dict:
+        """Admit a job against the run's limits, insert it, then start its runner."""
+        with self.store.transaction():
+            if check:
+                check()
+            run, cap = self._admit(run_id, text)
+            job = self.store.create_job(run_id=run_id, cap=cap, status="queued",
+                                        **fields(run, cap))
+        try:
+            pid = self.spawn(job["id"])
+        except OSError as e:
+            self.store.update_job(job["id"], status="failed", finished=time.time(),
+                                  error=f"cannot start runner: {e.strerror or e}")
+            raise TrioError(f"cannot start a runner for job {job['id']}: {e.strerror or e}")
+        self.store.update_job(job["id"], pid=pid)
+        return self.store.get_job(job["id"])
+
+    def _admit(self, run_id, text) -> tuple:
+        """Checks 2-5 of the refusal order; returns the run and the new job's cap."""
+        run = self._get_run(run_id)
+        if run["status"] != "active":
+            raise TrioError(f"run {run_id} is {run['status']}")
+        size = len(text.encode("utf-8"))
+        if size > MAX_PROMPT_BYTES:
+            raise TrioError(f"task text is {size} bytes (limit {MAX_PROMPT_BYTES}); "
+                            "put the details in a file and point to it")
+        jobs = self.store.list_jobs(run_id)
+        used, ceiling = self._used(jobs), run["ceiling"]
+        if ceiling and used >= ceiling:
+            raise TrioError(f"run {run_id} is at its ceiling ({used} of {ceiling} tokens used); "
+                            f"raise it with: trio cap {run_id} <tokens>")
+        active = sum(1 for j in jobs if j["status"] in ACTIVE)
+        if active >= run["parallel"]:
+            raise TrioError(f"run {run_id} already has {active} jobs running "
+                            f"(limit {run['parallel']}); wait for one to finish")
+        cap = max(1, min(int(ceiling * self.config["job_share"]), ceiling - used)) \
+            if ceiling else 0
+        return run, cap
+
+    def wait(self, job_ids: list, timeout: "float | None" = None) -> list:
+        for job_id in job_ids:
+            self._get_job(job_id)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            jobs = [self.store.get_job(j) for j in job_ids]
+            self._sweep(jobs)
+            jobs = [self.store.get_job(j) for j in job_ids]
+            if all(j["status"] in TERMINAL for j in jobs):
+                return jobs
+            pause = self.config["poll_seconds"]
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return jobs
+                pause = min(pause, left)
+            time.sleep(pause)
+
+    def cancel(self, job_id) -> dict:
+        self._get_job(job_id)
+        with self.store.transaction():   # a runner cannot claim the job meanwhile
+            job = self.store.get_job(job_id)
+            if job["status"] in TERMINAL:
+                return job
+            if job["status"] == "queued" or not is_runner(job["pid"], job_id):
+                # A queued job's runner sees the change and never claims it.
+                self.store.update_job(job_id, status="cancelled", finished=time.time())
+                return self.store.get_job(job_id)
+        try:
+            os.kill(job["pid"], signal.SIGTERM)   # the runner marks the job cancelled
+        except ProcessLookupError:   # it ended just now; the sweep settles its job
+            pass
+        return self.store.get_job(job_id)
+
+    def _sweep(self, jobs: list) -> None:
+        """Mark active jobs whose runner is gone as failed."""
+        for job in jobs:
+            if job["status"] not in ACTIVE or job["pid"] is None:
+                continue
+            if is_runner(job["pid"], job["id"]):
+                continue
+            with self.store.transaction():   # the runner may have finished meanwhile
+                fresh = self.store.get_job(job["id"])
+                if fresh["status"] in ACTIVE and fresh["pid"] == job["pid"]:
+                    self.store.update_job(job["id"], status="failed", finished=time.time(),
+                                          error="runner exited unexpectedly")
+
+    # -- status
+
+    def status(self, run_id=None) -> dict:
+        runs = [self._get_run(run_id)] if run_id is not None else self.store.list_runs(5)
+        return {"runs": [self._run_status(run) for run in runs]}
+
+    def _run_status(self, run: dict) -> dict:
+        self._sweep(self.store.list_jobs(run["id"]))
+        jobs = self.store.list_jobs(run["id"])
+        used = self._used(jobs)
+        by_tool = {}
+        for tool in TOOLS:
+            mine = [j for j in jobs if j["tool"] == tool]
+            if not mine:
+                continue
+            total = sum((j["usage"] for j in mine), Usage())
+            by_tool[tool] = {"fresh": total.fresh, "cached": total.cached,
+                             "output": total.output, "counted": self._used(mine),
+                             "estimated": total.estimated}
+        entries = []
+        for job in jobs:
+            entry = {k: v for k, v in job.items() if k not in _STATUS_HIDDEN}
+            entry["counted"] = self.counted(job)
+            entries.append(entry)
+        remaining = max(0, run["ceiling"] - used) if run["ceiling"] else None
+        return dict(run, used=used, remaining=remaining, by_tool=by_tool, jobs=entries)
+
+    # -- helpers
+
+    def _refuse_workers(self) -> None:
+        if self.depth >= self.config["max_depth"]:
+            raise TrioError(f"this agent is a trio worker (depth {self.depth}); "
+                            "workers cannot start jobs or teams")
+
+    def _get_run(self, run_id) -> dict:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise TrioError(f"no such run {run_id}")
+        return run
+
+    def _get_job(self, job_id) -> dict:
+        job = self.store.get_job(job_id)
+        if job is None:
+            raise TrioError(f"no such job {job_id}")
+        return job
+
+
+def usage_line(run_status: dict) -> str:
+    line = f"used {fmt_tokens(run_status['used'])}"
+    if run_status.get("ceiling"):
+        line += f" of {fmt_tokens(run_status['ceiling'])}"
+    by_tool = run_status.get("by_tool", {})
+    parts = [f"{tool} {fmt_tokens(by_tool[tool]['counted'])}"
+             for tool in TOOLS if by_tool.get(tool, {}).get("counted")]
+    if parts:
+        line += f" ({' · '.join(parts)})"
+    if any(t.get("estimated") for t in by_tool.values()):
+        line += " ~estimated"
+    return line

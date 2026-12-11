@@ -1,0 +1,416 @@
+import os
+import time
+
+from helpers import TrioTestCase
+from lookalike import LookAlikes
+from triolib.config import load_config
+from triolib.jobs import MAX_PROMPT_BYTES, Jobs, TrioError, usage_line
+from triolib.store import Store
+from triolib.usage import Usage
+
+WORKER_REFUSAL = "this agent is a trio worker (depth 1); workers cannot start jobs or teams"
+
+
+class JobsTestCase(TrioTestCase):
+    top_toml = ""
+    extra_toml = ""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(self.extra_toml, top_toml=self.top_toml)
+        self.store = Store()
+        self.addCleanup(self.store.close)
+        self.spawn = LookAlikes(self)
+        self.jobs = self.make()
+
+    def make(self, depth=0):
+        return Jobs(store=self.store, config=load_config(), spawn=self.spawn, depth=depth)
+
+    def finish(self, job_id, **fields):
+        fields.setdefault("status", "done")
+        self.store.update_job(job_id, **fields)
+
+
+class StartTests(JobsTestCase):
+    def test_start_run(self):
+        run = self.jobs.start_run("lead", cwd=str(self.tmp))
+        self.assertEqual((run["id"], run["status"]), ("r1", "active"))
+        self.assertEqual(run["cwd"], str(self.tmp))
+        self.assertEqual(run["ceiling"], 300000)
+
+    def test_start_run_cwd_defaults_to_absolute_current(self):
+        self.assertEqual(self.jobs.start_run("pair")["cwd"], os.path.abspath(os.getcwd()))
+        self.assertEqual(self.jobs.start_run("pair", cwd=".")["cwd"], os.path.abspath("."))
+
+    def test_start(self):
+        self.jobs.start_run("lead")
+        job = self.jobs.start("r1", "codex", "do x")
+        self.assertEqual((job["id"], job["status"], job["tier"]), ("j1", "queued", "low"))
+        self.assertIs(job["read_only"], False)
+        self.assertEqual(job["cap"], 102000)
+        self.assertEqual(job["role"], "worker")
+        self.assertEqual(self.spawn.calls, ["j1"])
+        self.assertEqual(job["pid"], self.spawn.procs[0].pid)
+        self.assertIn("do x", job["prompt"])
+        self.assertIn("trio run r1", job["prompt"])
+        self.assertNotIn("note", job)
+
+    def test_tier_lowered_with_note(self):
+        self.jobs.start_run("lead")
+        job = self.jobs.start("r1", "agy", "do x", tier="high")
+        self.assertEqual((job["tool"], job["tier"]), ("antigravity", "low"))
+        self.assertIn("note", job)
+        self.assertIn("low", job["note"])
+
+    def test_checker_and_manager(self):
+        self.jobs.start_run("lead")
+        job = self.jobs.start("r1", "codex", "check", role="checker", read_only=False)
+        self.assertEqual((job["tier"], job["read_only"]), ("medium", True))
+        job = self.jobs.start("r1", "claude", "plan", role="manager", tier="low")
+        self.assertEqual((job["tier"], job["read_only"]), ("low", True))
+        self.assertIn("read-only job", job["prompt"])
+
+    def test_worker_read_only_flag(self):
+        self.jobs.start_run("lead")
+        job = self.jobs.start("r1", "codex", "look", read_only=True)
+        self.assertIs(job["read_only"], True)
+        self.assertIn("read-only job", job["prompt"])
+
+    def test_unknown_role(self):
+        self.jobs.start_run("lead")
+        with self.assertRaises(TrioError) as e:
+            self.jobs.start("r1", "codex", "x", role="boss")
+        self.assertEqual(str(e.exception),
+                         "unknown role 'boss'; use manager, checker or worker")
+
+    def test_prompt_includes_newest_board_messages(self):
+        self.jobs.start_run("lead")
+        for i in range(25):
+            self.store.post("r1", "user", f"note {i:02d}")
+        prompt = self.jobs.start("r1", "codex", "do x")["prompt"]
+        self.assertIn("[user] note 24", prompt)
+        self.assertIn("[user] note 05", prompt)
+        self.assertNotIn("note 04", prompt)
+
+    def test_worker_depth_refusals(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "x")
+        self.finish("j1", session_id="s1")
+        worker = self.make(depth=1)
+        for call in (lambda: worker.start("r1", "codex", "y"),
+                     lambda: worker.start_run("lead"),
+                     lambda: worker.reply("j1", "more")):
+            with self.assertRaises(TrioError) as e:
+                call()
+            self.assertEqual(str(e.exception), WORKER_REFUSAL)
+
+    def test_unknown_and_inactive_run(self):
+        with self.assertRaisesRegex(TrioError, "^no such run r9$"):
+            self.jobs.start("r9", "codex", "x")
+        self.jobs.start_run("lead")
+        self.store.update_run("r1", status="done")
+        with self.assertRaisesRegex(TrioError, "^run r1 is done$"):
+            self.jobs.start("r1", "codex", "x")
+
+    def test_task_too_big(self):
+        self.jobs.start_run("lead")
+        with self.assertRaises(TrioError) as e:
+            self.jobs.start("r1", "codex", "x" * (MAX_PROMPT_BYTES + 1))
+        self.assertEqual(str(e.exception),
+                         "task text is 100001 bytes (limit 100000); "
+                         "put the details in a file and point to it")
+        self.jobs.start("r1", "codex", "x" * MAX_PROMPT_BYTES)
+
+    def test_ceiling_and_set_cap(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "x")
+        self.finish("j1", usage=Usage(200000, 0, 100000))
+        with self.assertRaises(TrioError) as e:
+            self.jobs.start("r1", "codex", "y")
+        self.assertEqual(str(e.exception),
+                         "run r1 is at its ceiling (300000 of 300000 tokens used); "
+                         "raise it with: trio cap r1 <tokens>")
+        self.assertEqual(self.jobs.set_cap("r1", 600000)["ceiling"], 600000)
+        self.assertEqual(self.jobs.start("r1", "codex", "y")["cap"], 204000)
+
+    def test_job_cap_never_below_one(self):
+        self.jobs.start_run("lead", cap=1000)
+        self.jobs.start("r1", "codex", "x")
+        self.finish("j1", usage=Usage(999, 0, 0))
+        self.assertEqual(self.jobs.start("r1", "codex", "y")["cap"], 1)
+
+    def test_no_ceiling_means_no_job_cap(self):
+        self.jobs.start_run("lead", spend="max")
+        self.assertEqual(self.jobs.start("r1", "codex", "x")["cap"], 0)
+        self.assertIn("Budget: no fixed limit.", self.store.get_job("j1")["prompt"])
+
+    def test_parallel_limit(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a")
+        self.jobs.start("r1", "antigravity", "b")
+        with self.assertRaises(TrioError) as e:
+            self.jobs.start("r1", "codex", "c")
+        self.assertEqual(str(e.exception),
+                         "run r1 already has 2 jobs running (limit 2); wait for one to finish")
+        self.finish("j1")
+        self.jobs.start("r1", "codex", "c")
+
+    def test_refusal_order_ceiling_before_parallel(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a")
+        self.jobs.start("r1", "codex", "b")
+        self.store.update_job("j1", usage=Usage(300000, 0, 0))
+        with self.assertRaisesRegex(TrioError, "at its ceiling"):
+            self.jobs.start("r1", "codex", "c")
+
+
+class WeightedCountTests(JobsTestCase):
+    extra_toml = "[weights]\ncodex = 2.0\n"
+
+    def test_weighted_used(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "x")
+        self.finish("j1", usage=Usage(100, 7, 50))
+        run = self.jobs.status("r1")["runs"][0]
+        self.assertEqual(run["used"], 300)
+        self.assertEqual(run["remaining"], 299700)
+        self.assertEqual(run["by_tool"]["codex"],
+                         {"fresh": 100, "cached": 7, "output": 50, "counted": 300,
+                          "estimated": False})
+        self.assertEqual(self.jobs.counted(self.store.get_job("j1")), 300)
+
+
+class JobShareTests(JobsTestCase):
+    top_toml = "job_share = 0.5"
+
+    def test_job_share(self):
+        self.jobs.start_run("lead")
+        self.assertEqual(self.jobs.start("r1", "codex", "x")["cap"], 150000)
+
+
+class ReplyTests(JobsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "x", tier="low", read_only=True)
+
+    def test_still_running(self):
+        self.store.update_job("j1", status="running")
+        with self.assertRaisesRegex(TrioError, "^job j1 is still running; wait for it first$"):
+            self.jobs.reply("j1", "more")
+
+    def test_no_session(self):
+        self.finish("j1")
+        with self.assertRaisesRegex(TrioError, "^job j1 has no session to continue$"):
+            self.jobs.reply("j1", "more")
+
+    def test_unknown_job(self):
+        with self.assertRaisesRegex(TrioError, "^no such job j9$"):
+            self.jobs.reply("j9", "more")
+
+    def test_continues_session(self):
+        self.finish("j1", session_id="s1")
+        job = self.jobs.reply("j1", "now fix it")
+        self.assertEqual((job["id"], job["parent"], job["session_id"], job["tool"]),
+                         ("j2", "j1", "s1", "codex"))
+        self.assertEqual((job["role"], job["tier"], job["read_only"]), ("worker", "low", True))
+        self.assertEqual(job["prompt"], "Follow-up from the agent that briefed you:\nnow fix it")
+        self.assertEqual(job["cap"], 102000)
+        self.assertEqual(self.spawn.calls, ["j1", "j2"])
+
+    def test_resumes_from_newest_job_in_session(self):
+        self.finish("j1", session_id="s1")
+        self.jobs.reply("j1", "again")
+        with self.assertRaisesRegex(TrioError, "^job j2 is still queued; wait for it first$"):
+            self.jobs.reply("j1", "and again")
+        self.finish("j2", session_id="s1")
+        self.assertEqual(self.jobs.reply("j1", "and again")["parent"], "j2")
+
+    def test_passes_the_run_checks(self):
+        self.finish("j1", session_id="s1", usage=Usage(300000, 0, 0))
+        with self.assertRaisesRegex(TrioError, "at its ceiling"):
+            self.jobs.reply("j1", "more")
+        self.jobs.set_cap("r1", 0)
+        with self.assertRaisesRegex(TrioError, "limit 100000"):
+            self.jobs.reply("j1", "x" * 100001)
+
+
+class WaitTests(JobsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.jobs.start_run("lead")
+
+    def test_dead_runner_is_swept(self):
+        self.jobs.start("r1", "codex", "a")
+        self.jobs.start("r1", "codex", "b")
+        self.store.update_job("j1", pid=999999999)
+        with self.assertRaisesRegex(TrioError, "already has 2 jobs running"):
+            self.jobs.start("r1", "codex", "c")
+        [job] = self.jobs.wait(["j1"], timeout=1)
+        self.assertEqual((job["status"], job["error"]),
+                         ("failed", "runner exited unexpectedly"))
+        self.assertIsNotNone(job["finished"])
+        self.jobs.start("r1", "codex", "c")
+
+    def test_reused_pid_does_not_keep_job_alive(self):
+        self.jobs.start("r1", "codex", "a")
+        stranger = self.spawn.start(["not-a-runner", "j1"])
+        self.store.update_job("j1", pid=stranger.pid)
+        [job] = self.jobs.wait(["j1"], timeout=1)
+        self.assertEqual(job["status"], "failed")
+        self.assertIsNone(stranger.poll())
+
+    def test_unrecorded_pid_is_not_swept(self):
+        self.store.create_job(run_id="r1", tool="codex", role="worker")
+        [job] = self.jobs.wait(["j1"], timeout=0.1)
+        self.assertEqual(job["status"], "queued")
+
+    def test_timeout_on_live_job(self):
+        self.jobs.start("r1", "codex", "a")
+        began = time.monotonic()
+        [job] = self.jobs.wait(["j1"], timeout=0.2)
+        self.assertGreaterEqual(time.monotonic() - began, 0.2)
+        self.assertEqual(job["status"], "queued")
+
+    def test_returns_when_all_terminal(self):
+        self.jobs.start("r1", "codex", "a")
+        self.jobs.start("r1", "claude", "b")
+        self.finish("j1")
+        self.finish("j2", status="failed")
+        began = time.monotonic()
+        jobs = self.jobs.wait(["j1", "j2"])
+        self.assertLess(time.monotonic() - began, 1)
+        self.assertEqual([j["status"] for j in jobs], ["done", "failed"])
+
+    def test_unknown_job(self):
+        with self.assertRaisesRegex(TrioError, "^no such job j9$"):
+            self.jobs.wait(["j9"], timeout=0)
+
+    def test_status_sweeps_too(self):
+        self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", pid=999999999)
+        self.assertEqual(self.jobs.status("r1")["runs"][0]["jobs"][0]["status"], "failed")
+
+
+class CancelTests(JobsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.jobs.start_run("lead")
+
+    def test_signals_the_runner(self):
+        self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", status="running")
+        job = self.jobs.cancel("j1")
+        self.assertEqual(self.spawn.procs[0].wait(5), -15)
+        self.assertEqual(job["status"], "running")   # the runner itself records the cancel
+
+    def test_queued_job_is_cancelled_directly(self):
+        self.jobs.start("r1", "codex", "a")
+        self.assertEqual(self.jobs.cancel("j1")["status"], "cancelled")
+
+    def test_without_live_runner(self):
+        self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", status="running", pid=999999999)
+        job = self.jobs.cancel("j1")
+        self.assertEqual(job["status"], "cancelled")
+        self.assertIsNotNone(job["finished"])
+
+    def test_never_signals_a_stranger(self):
+        self.jobs.start("r1", "codex", "a")
+        stranger = self.spawn.start(["not-a-runner"])
+        self.store.update_job("j1", status="running", pid=stranger.pid)
+        self.assertEqual(self.jobs.cancel("j1")["status"], "cancelled")
+        time.sleep(0.1)
+        self.assertIsNone(stranger.poll())
+
+    def test_terminal_job_unchanged(self):
+        self.jobs.start("r1", "codex", "a")
+        self.finish("j1")
+        self.assertEqual(self.jobs.cancel("j1")["status"], "done")
+        self.assertIsNone(self.spawn.procs[0].poll())
+
+    def test_unknown_job(self):
+        with self.assertRaisesRegex(TrioError, "^no such job j9$"):
+            self.jobs.cancel("j9")
+
+
+class RunControlTests(JobsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.jobs.start_run("lead")
+
+    def test_stop_run_and_set_cap(self):
+        self.jobs.start("r1", "codex", "a")
+        self.jobs.start("r1", "claude", "b")
+        self.store.update_job("j2", status="running")
+        self.assertEqual(self.jobs.stop_run("r1")["status"], "stopped")
+        self.assertEqual(self.store.get_job("j1")["status"], "cancelled")
+        self.assertEqual(self.spawn.procs[1].wait(5), -15)
+        with self.assertRaisesRegex(TrioError, "^run r1 is stopped$"):
+            self.jobs.start("r1", "codex", "c")
+        run = self.jobs.set_cap("r1", 500000)
+        self.assertEqual((run["status"], run["ceiling"]), ("active", 500000))
+
+    def test_set_cap_zero_and_negative(self):
+        self.assertEqual(self.jobs.set_cap("r1", 0)["ceiling"], 0)
+        with self.assertRaises(TrioError):
+            self.jobs.set_cap("r1", -1)
+        with self.assertRaisesRegex(TrioError, "^no such run r9$"):
+            self.jobs.set_cap("r9", 5)
+
+    def test_set_cap_leaves_done_run_done(self):
+        self.store.update_run("r1", status="done")
+        self.assertEqual(self.jobs.set_cap("r1", 5)["status"], "done")
+
+    def test_stop_unknown_run(self):
+        with self.assertRaisesRegex(TrioError, "^no such run r9$"):
+            self.jobs.stop_run("r9")
+
+
+class StatusTests(JobsTestCase):
+    def test_status_shape(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a", schema={"type": "object"})
+        self.finish("j1", usage=Usage(1000, 50, 500, True), result="answer",
+                    structured={"a": 1})
+        run = self.jobs.status("r1")["runs"][0]
+        self.assertEqual((run["id"], run["used"], run["remaining"]), ("r1", 1500, 298500))
+        self.assertEqual(run["by_tool"], {"codex": {"fresh": 1000, "cached": 50, "output": 500,
+                                                    "counted": 1500, "estimated": True}})
+        [job] = run["jobs"]
+        for gone in ("prompt", "result", "structured", "schema"):
+            self.assertNotIn(gone, job)
+        self.assertEqual((job["id"], job["counted"]), ("j1", 1500))
+
+    def test_no_ceiling_and_newest_five(self):
+        for _ in range(7):
+            self.jobs.start_run("pair", spend="max")
+        runs = self.jobs.status()["runs"]
+        self.assertEqual([r["id"] for r in runs], ["r7", "r6", "r5", "r4", "r3"])
+        self.assertIsNone(runs[0]["remaining"])
+        self.assertEqual(runs[0]["by_tool"], {})
+
+    def test_unknown_run(self):
+        with self.assertRaisesRegex(TrioError, "^no such run r9$"):
+            self.jobs.status("r9")
+
+
+class UsageLineTests(TrioTestCase):
+    def status(self, ceiling, estimated=False):
+        tool = {"fresh": 0, "cached": 0, "output": 0, "estimated": False}
+        return {"used": 151000, "ceiling": ceiling, "by_tool": {
+            "antigravity": dict(tool, counted=53000, estimated=estimated),
+            "claude": dict(tool, counted=0),
+            "codex": dict(tool, counted=98000)}}
+
+    def test_with_ceiling(self):
+        self.assertEqual(usage_line(self.status(300000)),
+                         "used 151k of 300k (codex 98k · antigravity 53k)")
+
+    def test_without_ceiling(self):
+        self.assertEqual(usage_line(self.status(0)),
+                         "used 151k (codex 98k · antigravity 53k)")
+
+    def test_estimated(self):
+        self.assertEqual(usage_line(self.status(300000, estimated=True)),
+                         "used 151k of 300k (codex 98k · antigravity 53k) ~estimated")
