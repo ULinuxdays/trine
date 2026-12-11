@@ -1,7 +1,8 @@
 import json
 import unittest
 
-from triolib.engine import PLAN_SCHEMA, REVIEW_SCHEMA, VERDICT_SCHEMA, cut, run_mode
+from triolib.engine import (PLAN_SCHEMA, REVIEW_SCHEMA, VERDICT_SCHEMA, cut, cut_bytes,
+                            run_mode)
 from triolib.jobs import TrioError
 
 
@@ -18,15 +19,19 @@ class FakeJobs:
         self.calls = []
         self.waits = []
         self.by_id = {}
+        self.session = {}    # job id -> session key
+        self.pending = set()  # started, not yet waited for
         self.n = 0
         self.raises_at = raises_at
 
-    def _next(self, tool, role):
+    def _next(self, tool, role, session=None):
         self.n += 1
         if self.raises_at == self.n:
             raise TrioError("run r1 is at its ceiling (10 of 10 tokens used)")
         j = dict(self.script.pop(0), id=f"j{self.n}", tool=tool, role=role, tier="low")
         self.by_id[j["id"]] = j
+        self.session[j["id"]] = session or j["id"]
+        self.pending.add(j["id"])
         return j
 
     def start(self, run_id, tool, task, role="worker", tier=None, read_only=None, schema=None):
@@ -37,10 +42,15 @@ class FakeJobs:
     def reply(self, job_id, message, schema=None):
         self.calls.append(dict(method="reply", job=job_id, schema=schema, text=message))
         base = self.by_id[job_id]
-        return self._next(base["tool"], base["role"])
+        key = self.session[job_id]
+        newest = [i for i in self.by_id if self.session[i] == key][-1]
+        if newest in self.pending:
+            raise TrioError(f"job {newest} is still queued; wait for it first")
+        return self._next(base["tool"], base["role"], key)
 
     def wait(self, ids, timeout=None):
         self.waits.append(list(ids))
+        self.pending -= set(ids)
         return [self.by_id[i] for i in ids]
 
     def counted(self, j):
@@ -230,6 +240,135 @@ class LeadTests(unittest.TestCase):
         self.assertIn("stopped_over_cap", fake.calls[2]["text"])
         self.assertIn("partial", fake.calls[2]["text"])
         self.assertEqual(r["status"], "done")
+
+
+def raw_review(**fields):
+    base = {"done": False, "summary": "s", "followups": [], "new_tasks": []}
+    return job("", structured=dict(base, **fields))
+
+
+class MalformedOutputTests(unittest.TestCase):
+    def pair_summary(self, issues):
+        _, r, _ = go("pair", [job("v1"), job("", structured={"ok": False, "issues": issues})],
+                     rounds=0)
+        self.assertEqual(r["status"], "done")
+        return r["summary"]
+
+    def test_issue_shapes(self):
+        self.assertTrue(self.pair_summary(5).endswith("Unresolved: "))
+        self.assertTrue(self.pair_summary("typo").endswith("Unresolved: "))
+        self.assertTrue(self.pair_summary([1]).endswith("Unresolved: 1"))
+        self.assertIn("Unresolved: {'a': 1}", self.pair_summary([{"a": 1}]))
+
+    def test_issue_shapes_on_send_back(self):
+        _, r, _ = go("pair", [job("v1"), job("", structured={"ok": False, "issues": 5}),
+                              job("v2"), job("", structured=OK)])
+        self.assertEqual((r["status"], r["summary"]), ("done", "v2"))
+
+    def test_lead_review_shapes(self):
+        bad = [
+            {"followups": [{"job": ["x"], "message": "m"}]},
+            {"followups": 5},
+            {"followups": ["str", 7, None]},
+            {"followups": [{"job": "j2", "message": 5}, {"job": "j2"}]},
+            {"new_tasks": 5},
+            {"new_tasks": [5, "x", {"tool": ["a"], "task": 3}, {"tool": {}, "task": "ok"}]},
+            {"summary": 7},
+            {"followups": None, "new_tasks": None},
+        ]
+        for fields in bad:
+            script = [plan(("codex", "a")), job("ra"), raw_review(**fields)]
+            if fields.get("new_tasks") == [5, "x", {"tool": ["a"], "task": 3},
+                                           {"tool": {}, "task": "ok"}]:
+                script += [job("rc")]
+            script += [review()]
+            _, r, _ = go("lead", script, rounds=1)
+            self.assertEqual(r["status"], "done", fields)
+            self.assertIsInstance(r["summary"], str)
+
+
+class SameThreadFollowupTests(unittest.TestCase):
+    def test_merged_into_one_reply(self):
+        script = [plan(("codex", "a")), job("ra"),
+                  review(False, "w", followups=[{"job": "j2", "message": "one"},
+                                                {"job": "j2", "message": "two"}]),
+                  job("ra2"),
+                  review(False, "w2", followups=[{"job": "j2", "message": "x"},
+                                                 {"job": "j4", "message": "y"}]),
+                  job("ra3"), review()]
+        fake, r, _ = go("lead", script, rounds=2)
+        replies = [c for c in fake.calls if c["method"] == "reply" and c["schema"] is None]
+        self.assertEqual([(c["job"], c["text"]) for c in replies],
+                         [("j2", "one\n\ntwo"), ("j2", "x\n\ny")])
+        self.assertEqual(r["status"], "done")
+
+    def test_unresolved_counts_threads(self):
+        script = [plan(("codex", "a")), job("ra"),
+                  review(False, "w", followups=[{"job": "j2", "message": "one"},
+                                                {"job": "j2", "message": "two"}])]
+        _, r, _ = go("lead", script, rounds=0)
+        self.assertIn("wanted 1 follow-ups and 0 new tasks", r["summary"])
+
+    def test_fake_models_the_gate(self):
+        fake = FakeJobs([job("a"), job("b")])
+        first = fake.start("r1", "codex", "t")
+        with self.assertRaises(TrioError):
+            fake.reply(first["id"], "m")
+
+
+class BudgetTests(unittest.TestCase):
+    def test_eight_big_results(self):
+        big = "é" * 20000
+        tasks = [("codex", str(i)) for i in range(8)]
+        script = [plan(*tasks)] + [job(big)] * 8 + [review()]
+        fake, _, _ = go("lead", script, parallel=8, workers=("codex", "antigravity", "claude",
+                                                             "codex"))
+        text = fake.calls[-1]["text"]
+        self.assertLess(len(text.encode("utf-8")), 100000)
+        self.assertEqual(text.count(" (truncated)"), 8)
+
+    def test_cut_never_splits_a_character(self):
+        for text in ("é" * 50, "日本語" * 20, "a😀" * 40):
+            for limit in range(1, 30):
+                out = cut_bytes(text, limit)
+                out.encode("utf-8").decode("utf-8")
+                self.assertTrue(out.endswith(" (truncated)"))
+                self.assertLessEqual(len(out[:-len(" (truncated)")].encode("utf-8")), limit)
+
+    def test_cut_uses_shared_budget(self):
+        self.assertEqual(cut("x" * 30000, pieces=1), "x" * 20000 + " (truncated)")
+        self.assertEqual(cut("x" * 30000, pieces=4), "x" * 15000 + " (truncated)")
+        self.assertEqual(cut("x" * 15000, pieces=4), "x" * 15000)
+
+    def test_long_task_starts_nothing(self):
+        fake = FakeJobs([])
+        r = run_mode(fake, make_run("pair"), "x" * 30001, out=lambda _: None)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(r, {"status": "stopped", "summary": "", "reason":
+                             "task text is 30001 bytes (limit 30000); put the details in a file "
+                             "and point to it"})
+
+
+class WorkerCountTests(unittest.TestCase):
+    def test_relay_with_three_workers(self):
+        fake, r, _ = go("relay", [job("P"), job("b"), job("", structured=OK)],
+                        workers=("codex", "antigravity", "claude"))
+        self.assertEqual([c["tool"] for c in fake.calls], ["claude", "codex", "antigravity"])
+        self.assertEqual(r["status"], "done")
+
+    def test_council_with_three_workers(self):
+        fake, r, _ = go("council", [job("A")] * 7, workers=("codex", "antigravity", "claude"))
+        self.assertEqual([c["tool"] for c in fake.calls[:3]], ["claude", "codex", "antigravity"])
+        self.assertEqual(r["status"], "done")
+
+
+class PartialGroupTests(unittest.TestCase):
+    def test_started_jobs_are_waited_for(self):
+        fake, r, lines = go("council", [job("A", tokens=5), job("B")], raises_at=2)
+        self.assertEqual(fake.waits, [["j1"]])
+        self.assertIn("j1 done · 5", lines)
+        self.assertEqual((r["status"], r["reason"]),
+                         ("stopped", "run r1 is at its ceiling (10 of 10 tokens used)"))
 
 
 class FailureTests(unittest.TestCase):

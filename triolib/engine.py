@@ -2,7 +2,9 @@
 from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens
 from .jobs import TrioError
 
-MAX_EMBED = 20000
+EMBED_BUDGET = 60000   # bytes of answers embedded in one prompt
+PIECE_LIMIT = 20000    # bytes for one embedded answer
+TASK_LIMIT = 30000     # bytes of task text
 
 PLAN_SCHEMA = {
     "type": "object",
@@ -38,9 +40,22 @@ VERDICT_SCHEMA = {
 }
 
 
-def cut(text) -> str:
-    text = text or ""
-    return text if len(text) <= MAX_EMBED else text[:MAX_EMBED] + " (truncated)"
+def cut_bytes(text, limit: int) -> str:
+    """At most `limit` UTF-8 bytes of text, on a character boundary, marked when cut."""
+    text = text if isinstance(text, str) else ""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    return raw[:limit].decode("utf-8", "ignore") + " (truncated)"
+
+
+def cut(text, pieces: int = 1) -> str:
+    """Cut one of `pieces` answers that share a prompt's embed budget."""
+    return cut_bytes(text, min(PIECE_LIMIT, EMBED_BUDGET // max(1, pieces)))
+
+
+def as_list(value) -> list:
+    return value if isinstance(value, list) else []
 
 
 class _Stop(Exception):
@@ -85,7 +100,17 @@ class _Engine:
         size = max(1, self.run["parallel"])
         done = []
         for i in range(0, len(starters), size):
-            started = [s() for s in starters[i:i + size]]
+            started = []
+            try:
+                for s in starters[i:i + size]:
+                    started.append(s())
+            except TrioError:
+                if started:     # do not leave the earlier jobs running unwaited
+                    try:
+                        self.settle(started, allow_cap=True)
+                    except _Stop:
+                        pass
+                raise
             done += self.settle(started, allow_cap)
         return done
 
@@ -97,7 +122,7 @@ class _Engine:
         v = job.get("structured")
         if not isinstance(v, dict) or not isinstance(v.get("ok"), bool):
             raise _Stop("checker returned no verdict")
-        return v
+        return {"ok": v["ok"], "issues": [str(i) for i in as_list(v.get("issues"))]}
 
     # -- pair and relay
 
@@ -108,7 +133,7 @@ class _Engine:
                                 f"The task:\n{self.task}")
 
     def relay(self):
-        m, (w1, w2) = self.run["manager"], self.run["workers"]
+        m, w1, w2 = self.run["manager"], self.run["workers"][0], self.run["workers"][1]
         plan = self.one(lambda: self.start(
             m, f"Write a plan for this task. Do not edit any files.\n\nThe task:\n{self.task}",
             role="manager"))
@@ -116,19 +141,20 @@ class _Engine:
         builder = self.one(lambda: self.start(
             w1, f"Carry out this plan.\n\nThe task:\n{self.task}\n\nThe plan:\n{cut(plan['result'])}"))
         return self.review_loop(builder, w2, "Check this work against the task and the plan.\n\n"
-                                f"The task:\n{self.task}\n\nThe plan:\n{cut(plan['result'])}")
+                                f"The task:\n{self.task}\n\nThe plan:\n{cut(plan['result'], 2)}",
+                                pieces=2)
 
-    def review_loop(self, doer, checker_tool, brief):
+    def review_loop(self, doer, checker_tool, brief, pieces=1):
         self.best = doer["result"] or ""
         check = self.one(lambda: self.start(
-            checker_tool, f"{brief}\n\nThe work to check:\n{cut(doer['result'])}",
+            checker_tool, f"{brief}\n\nThe work to check:\n{cut(doer['result'], pieces)}",
             role="checker", schema=VERDICT_SCHEMA))
         first_check = check["id"]
         verdict = self.verdict(check)
         rounds = self.run["review_rounds"]
         while not verdict["ok"] and rounds > 0:
             rounds -= 1
-            issues = "\n".join(f"- {i}" for i in verdict.get("issues") or [])
+            issues = "\n".join(f"- {i}" for i in verdict["issues"])
             redo = self.one(lambda: self.reply(
                 doer["id"], f"A checker found these issues with your work:\n{issues}\n"
                             "Please fix them and give your full updated answer."))
@@ -140,19 +166,19 @@ class _Engine:
             verdict = self.verdict(check)
         if verdict["ok"]:
             return self.best
-        return f"{self.best}\n\nUnresolved: {'; '.join(verdict.get('issues') or [])}"
+        return f"{self.best}\n\nUnresolved: {'; '.join(verdict['issues'])}"
 
     # -- council
 
     def council(self):
-        tools = [self.run["manager"], *self.run["workers"]]
+        tools = [self.run["manager"], *self.run["workers"][:2]]
         question = f"Answer this question. Do not edit any files.\n\n{self.task}"
         firsts = self.group([lambda t=t: self.start(t, question, read_only=True) for t in tools])
         answers = [j["result"] or "" for j in firsts]
         self.best = answers[0]
 
         def revise(i):
-            others = "\n\n".join(f"Answer from {tools[k]}:\n{cut(answers[k])}"
+            others = "\n\n".join(f"Answer from {tools[k]}:\n{cut(answers[k], 2)}"
                                  for k in range(3) if k != i)
             return lambda: self.reply(
                 firsts[i]["id"], f"Here are the other two answers to the same question:\n\n"
@@ -161,7 +187,7 @@ class _Engine:
         finals = self.group([revise(i) for i in range(3)])
         answers = [j["result"] or "" for j in finals]
         self.best = answers[0]
-        shown = "\n\n".join(f"Answer {n + 1} (from {tools[n]}):\n{cut(a)}"
+        shown = "\n\n".join(f"Answer {n + 1} (from {tools[n]}):\n{cut(a, 3)}"
                             for n, a in enumerate(answers))
         merge = self.one(lambda: self.start(
             tools[0], f"Three agents answered the same question. Merge them into one answer.\n\n"
@@ -242,7 +268,7 @@ class _Engine:
             threads[owner[job["id"]]] = job
 
     def review(self, plan_id, threads, owner) -> dict:
-        shown = "\n\n".join(f"Job {j['id']} on {j['tool']} ended {j['status']}:\n{cut(j['result'])}"
+        shown = "\n\n".join(f"Job {j['id']} on {j['tool']} ended {j['status']}:\n{cut(j['result'], len(threads))}"
                             for j in threads.values())
         job = self.one(lambda: self.reply(
             plan_id, f"Your workers have finished. Here are the results.\n\n{shown}\n\n"
@@ -252,19 +278,26 @@ class _Engine:
         r = job.get("structured")
         if not isinstance(r, dict) or not isinstance(r.get("done"), bool):
             raise _Stop("manager returned no review")
-        self.best = r.get("summary") or ""
-        followups = []
-        for f in r.get("followups") or []:
-            root = owner.get(f.get("job")) if isinstance(f, dict) else None
+        self.best = r["summary"] if isinstance(r.get("summary"), str) else ""
+        merged = {}    # thread -> follow-up messages, in the order given
+        for f in as_list(r.get("followups")):
+            root = owner.get(f.get("job")) if isinstance(f, dict) and isinstance(f.get("job"), str) \
+                and isinstance(f.get("message"), str) else None
             if root is None:
-                self.out(f"skipped a follow-up naming an unknown job: {f}")
+                self.out(f"skipped a follow-up that is malformed or names an unknown job: {f}")
             else:
-                followups.append((root, str(f.get("message", ""))))
-        return {"done": r["done"], "followups": followups,
+                merged.setdefault(root, []).append(f["message"])
+        return {"done": r["done"],
+                "followups": [(root, "\n\n".join(m)) for root, m in merged.items()],
                 "new_tasks": self.clean_tasks(r.get("new_tasks"))}
 
 
 def run_mode(jobs, run: dict, task: str, out=print) -> dict:
+    size = len(task.encode("utf-8"))
+    if size > TASK_LIMIT:
+        return {"status": "stopped", "summary": "", "reason":
+                f"task text is {size} bytes (limit {TASK_LIMIT}); "
+                "put the details in a file and point to it"}
     engine = _Engine(jobs, run, task, out)
     flow = {"pair": engine.pair, "relay": engine.relay,
             "council": engine.council, "lead": engine.lead}[run["flow"]]
