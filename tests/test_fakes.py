@@ -1,0 +1,91 @@
+import json
+import os
+import subprocess
+
+from fake_env import isolate_fake_env
+from helpers import FAKES, FIXTURES, TrioTestCase
+from triolib.adapters import JobSpec, ParseState, get_adapter
+from triolib.usage import Usage
+
+BINS = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
+
+
+class FakeToolTests(TrioTestCase):
+    def setUp(self):
+        super().setUp()
+        isolate_fake_env(self)
+
+    def call(self, tool, prompt, **env):
+        cmd = get_adapter(tool).command(str(FAKES / BINS[tool]),
+                                        JobSpec(prompt=prompt, tier="low", read_only=False))
+        return subprocess.run(cmd, env={**os.environ, **env}, cwd=self.tmp,
+                              capture_output=True, text=True, timeout=10)
+
+    def parse(self, tool, stdout):
+        adapter, state = get_adapter(tool), ParseState()
+        for line in stdout.splitlines():
+            adapter.feed(state, line)
+        return state
+
+    def log(self):
+        return [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+
+    def test_default_reply_parses_for_every_tool(self):
+        for tool in BINS:
+            with self.subTest(tool=tool):
+                out = self.call(tool, "hello")
+                self.assertEqual(out.returncode, 0)
+                s = self.parse(tool, out.stdout)
+                self.assertEqual(s.text, "ok")
+                self.assertEqual(s.usage, Usage(100, 0, 10))
+                self.assertEqual(s.session_id, f"fake-{tool}-1")
+                self.assertTrue(s.finished)
+                self.assertIsNone(s.error)
+
+    def test_matching_reply_with_structured_output(self):
+        replies = json.dumps([
+            {"match": "nope", "text": "wrong"},
+            {"match": "check", "text": '{"ok": true}', "structured": {"ok": True},
+             "fresh": 7, "output": 3}])
+        for tool in BINS:
+            with self.subTest(tool=tool):
+                out = self.call(tool, "please check this", FAKE_REPLIES=replies)
+                s = self.parse(tool, out.stdout)
+                self.assertEqual(s.text, '{"ok": true}')
+                self.assertEqual(s.structured, {"ok": True})
+                self.assertEqual(s.usage, Usage(7, 0, 3))
+
+    def test_claude_reports_usage_before_result(self):
+        out = self.call("claude", "hi")
+        s = self.parse("claude", "\n".join(out.stdout.splitlines()[:-1]))
+        self.assertFalse(s.finished)
+        self.assertGreater(s.usage.counted(), 0)
+
+    def test_call_log(self):
+        self.call("codex", "do it", TRIO_RUN="r1", TRIO_JOB="j2", OTHER="x")
+        [entry] = self.log()
+        self.assertEqual(entry["tool"], "codex")
+        self.assertEqual(entry["argv"][-1], "do it")
+        self.assertEqual(entry["cwd"], str(self.tmp))
+        self.assertEqual(entry["env"]["TRIO_RUN"], "r1")
+        self.assertEqual(entry["env"]["TRIO_JOB"], "j2")
+        self.assertEqual(entry["env"]["TRIO_HOME"], str(self.home))
+        self.assertNotIn("OTHER", entry["env"])
+
+    def test_fixture_exit_and_stderr(self):
+        fixture = FIXTURES / "claude-write.jsonl"
+        out = self.call("claude", "x", FAKE_FIXTURE=str(fixture), FAKE_EXIT="3",
+                        FAKE_STDERR="not signed in")
+        self.assertEqual(out.stdout, fixture.read_text())
+        self.assertEqual(out.returncode, 3)
+        self.assertIn("not signed in", out.stderr)
+
+    def test_management_commands(self):
+        for args in (["mcp", "list"], ["--version"], ["auth"], ["login"], ["usage"]):
+            out = subprocess.run([str(FAKES / "agy")] + args, capture_output=True, text=True,
+                                 env={**os.environ, "FAKE_MCP_LIST": "1"}, timeout=10)
+            self.assertEqual((out.returncode, out.stdout), (0, "trio\n"))
+        out = subprocess.run([str(FAKES / "codex"), "mcp", "list"], capture_output=True,
+                             text=True, timeout=10)
+        self.assertEqual((out.returncode, out.stdout), (0, ""))
+        self.assertEqual([e["tool"] for e in self.log()], ["antigravity"] * 5 + ["codex"])

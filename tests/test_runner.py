@@ -1,0 +1,315 @@
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest import mock
+
+from fake_env import isolate_fake_env
+from helpers import FAKES, FIXTURES, TrioTestCase
+from triolib import paths, runner
+from triolib.runner import notes_from, pid_alive, run_job, spawn_runner
+from triolib.store import Store
+from triolib.usage import Usage
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def wait_for(check, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.05)
+    return check()
+
+
+def kill_quietly(pid):
+    """Cleanup for a test that failed before its runner finished."""
+    if not pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+class RunnerTestCase(TrioTestCase):
+    def setUp(self):
+        super().setUp()
+        isolate_fake_env(self)
+        self.write_config()
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.store = Store()
+        self.addCleanup(self.store.close)
+        self.run_row = self.store.create_run(cwd=str(self.work), task="t")
+        self.addCleanup(self.assert_no_fakes_left)
+
+    def job(self, tool="claude", **fields):
+        fields = {"prompt": "do the thing", "role": "worker", "tier": "low", "cap": 0,
+                  **fields}
+        return self.store.create_job(run_id=self.run_row["id"], tool=tool, **fields)["id"]
+
+    def get(self, job_id):
+        return self.store.get_job(job_id)
+
+    def replies(self, *entries):
+        os.environ["FAKE_REPLIES"] = json.dumps(list(entries))
+
+    def config(self, top="", extra=""):
+        self.write_config(extra)
+        self.config_file.write_text(top + self.config_file.read_text())
+
+    @staticmethod
+    def fake_bin(tool):
+        return str(FAKES / {"antigravity": "agy"}.get(tool, tool))
+
+    def set_bin(self, tool, path):
+        self.config_file.write_text(
+            self.config_file.read_text().replace(self.fake_bin(tool), str(path)))
+
+    def fakes_alive(self):
+        """Pids of fake tools started by this test (found by their FAKE_LOG)."""
+        marker = f"FAKE_LOG={self.fake_log}".encode()
+        found = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                env = (proc / "environ").read_bytes().split(b"\0")
+                cmdline = (proc / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if marker in env and b"fake_tool.py" in cmdline and pid_alive(int(proc.name)):
+                found.append(int(proc.name))
+        return found
+
+    def assert_no_fakes_left(self):
+        self.assertTrue(wait_for(lambda: not self.fakes_alive(), 3), self.fakes_alive())
+
+
+class RunJobTests(RunnerTestCase):
+    def test_replay_claude_write(self):
+        os.environ["FAKE_FIXTURE"] = str(FIXTURES / "claude-write.jsonl")
+        j = self.job()
+        self.assertEqual(run_job(j), "done")
+        job = self.get(j)
+        self.assertEqual(job["status"], "done")
+        self.assertTrue(job["result"].startswith("I created"))
+        self.assertEqual(job["usage"], Usage(12616, 36222, 133))
+        self.assertEqual(job["session_id"], "b82ba37d-05b7-45c2-99db-643a1a83a4ff")
+        self.assertEqual(len(paths.log_path(j).read_text().splitlines()), 5)
+        self.assertEqual(job["pid"], os.getpid())
+        self.assertIsNotNone(job["started"])
+        self.assertGreaterEqual(job["finished"], job["started"])
+        self.assertIsNone(job["session_total"])
+
+    def test_tool_environment_and_cwd(self):
+        j = self.job()
+        self.assertEqual(j, "j1")
+        run_job(j)
+        [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+        self.assertEqual(call["cwd"], str(self.work))
+        self.assertEqual(call["env"]["TRIO_RUN"], "r1")
+        self.assertEqual(call["env"]["TRIO_JOB"], "j1")
+        self.assertEqual(call["env"]["TRIO_DEPTH"], "1")
+
+    def test_depth_increments(self):
+        os.environ["TRIO_DEPTH"] = "1"
+        run_job(self.job())
+        [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+        self.assertEqual(call["env"]["TRIO_DEPTH"], "2")
+
+    def test_model_from_tier(self):
+        self.config(extra='[tools.claude.models]\nlow = "sonnet"\n')
+        run_job(self.job())
+        [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+        self.assertIn("--model", call["argv"])
+        self.assertEqual(call["argv"][call["argv"].index("--model") + 1], "sonnet")
+
+    def test_notes_posted_to_board(self):
+        self.replies({"match": "", "text": "all good\nNOTES FOR TEAMMATES:\nuse port 8080"})
+        j = self.job(tool="codex")
+        self.assertEqual(run_job(j), "done")
+        [msg] = self.store.messages(self.run_row["id"])
+        self.assertEqual(msg["sender"], "codex:j1")
+        self.assertEqual(msg["body"], "use port 8080")
+
+    def test_board_without_marker_gets_first_400_characters(self):
+        text = "word " * 200
+        self.replies({"match": "", "text": text})
+        run_job(self.job())
+        [msg] = self.store.messages(self.run_row["id"])
+        self.assertEqual(msg["body"], text[:400])
+
+    def test_notes_from(self):
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES: x\nNOTES FOR TEAMMATES:\n y \n"), "y")
+        self.assertEqual(notes_from("  short  "), "  short  "[:400])
+        self.assertEqual(notes_from("z" * 500), "z" * 400)
+
+    def test_codex_resume_subtracts_parent_session_total(self):
+        parent = self.job(tool="codex", status="done", session_id="01a265b3",
+                          session_total=Usage(2162, 24576, 67))
+        schema = {"type": "object", "properties": {"filename": {"type": "string"}}}
+        child = self.job(tool="codex", parent=parent, session_id="01a265b3", schema=schema)
+        os.environ["FAKE_FIXTURE"] = str(FIXTURES / "codex-resume-schema.jsonl")
+        self.assertEqual(run_job(child), "done")
+        job = self.get(child)
+        self.assertEqual(job["usage"], Usage(14440, 0, 16))
+        self.assertEqual(job["structured"], {"filename": "probe.txt"})
+        self.assertEqual(job["session_total"], Usage(16602, 24576, 83))
+        self.assertEqual(json.loads(paths.schema_path(child).read_text()), schema)
+        [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+        self.assertEqual(call["argv"][:3], ["exec", "resume", "01a265b3"])
+        self.assertIn(str(paths.schema_path(child)), call["argv"])
+
+    def test_stopped_over_cap(self):
+        os.environ["FAKE_FIXTURE"] = str(FIXTURES / "claude-write.jsonl")
+        os.environ["FAKE_DELAY"] = "0.2"
+        j = self.job(cap=100)
+        self.assertEqual(run_job(j), "stopped_over_cap")
+        job = self.get(j)
+        self.assertEqual(job["status"], "stopped_over_cap")
+        self.assertGreater(job["usage"].counted(), 100)
+        self.assertLess(len(paths.log_path(j).read_text().splitlines()), 5)
+
+    def test_cap_uses_tool_weight(self):
+        # 110 counted tokens, weight 0.5 -> 55, under a cap of 100
+        self.config(extra="[weights]\nclaude = 0.5\n")
+        self.assertEqual(run_job(self.job(cap=100)), "done")
+
+    def test_finished_over_cap_is_done(self):
+        # the final event arrives in one go; the cap only applies while the tool is working
+        self.replies({"match": "", "text": "fine", "fresh": 500, "output": 10})
+        self.assertEqual(run_job(self.job(tool="codex", cap=100)), "done")
+
+    def test_timed_out_with_no_output(self):
+        self.config(top="job_timeout_minutes = 0.01\n")
+        os.environ["FAKE_DELAY"] = "2"
+        j = self.job()
+        started = time.monotonic()
+        self.assertEqual(run_job(j), "timed_out")
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(self.get(j)["status"], "timed_out")
+
+    def test_tool_ignoring_sigterm_is_killed_after_grace(self):
+        stubborn = self.tmp / "stubborn"
+        stubborn.write_text("#!/usr/bin/python3\nimport signal, time\n"
+                            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n")
+        stubborn.chmod(0o755)
+        self.config(top="job_timeout_minutes = 0.005\n")
+        self.set_bin("claude", stubborn)
+        with mock.patch.object(runner, "GRACE_SECONDS", 0.3):
+            started = time.monotonic()
+            self.assertEqual(run_job(self.job()), "timed_out")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_failed_with_stderr(self):
+        os.environ.update(FAKE_EXIT="3", FAKE_STDERR="not signed in",
+                          FAKE_FIXTURE=str(self.tmp / "empty"))
+        (self.tmp / "empty").write_text("")
+        j = self.job()
+        self.assertEqual(run_job(j), "failed")
+        self.assertIn("not signed in", self.get(j)["error"])
+
+    def test_failed_with_exit_code_only(self):
+        os.environ.update(FAKE_EXIT="4", FAKE_FIXTURE=str(self.tmp / "empty"))
+        (self.tmp / "empty").write_text("")
+        j = self.job()
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["error"], "exit code 4")
+
+    def test_missing_working_folder(self):
+        self.work.rmdir()
+        j = self.job()
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["error"],
+                         f"cannot run '{self.fake_bin('claude')}': "
+                         f"working folder '{self.work}' not found")
+
+    def test_missing_binary(self):
+        self.set_bin("codex", "/nonexistent/codex")
+        j = self.job(tool="codex")
+        self.assertEqual(run_job(j), "failed")
+        job = self.get(j)
+        self.assertEqual(job["error"], "cannot run '/nonexistent/codex': not found")
+        self.assertIsNotNone(job["finished"])
+
+    def test_no_answer_in_output(self):
+        junk = self.tmp / "junk.txt"
+        junk.write_text("warning: something\n")
+        os.environ["FAKE_FIXTURE"] = str(junk)
+        j = self.job()
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["error"], "no answer in output")
+        self.assertEqual(self.store.messages(self.run_row["id"]), [])
+
+    def test_usage_estimated_when_tool_reports_none(self):
+        self.replies({"match": "", "text": "a fairly long answer", "fresh": 0, "output": 0})
+        j = self.job()
+        self.assertEqual(run_job(j), "done")
+        usage = self.get(j)["usage"]
+        self.assertTrue(usage.estimated)
+        self.assertGreater(usage.counted(), 0)
+        self.assertEqual(usage, Usage(len("do the thing") // 4, 0,
+                                      len("a fairly long answer") // 4, True))
+
+    def test_runner_error_marks_job_failed_and_stops_tool(self):
+        os.environ["FAKE_DELAY"] = "0.3"
+        j = self.job()
+        with mock.patch("triolib.adapters.claude.ClaudeAdapter.handle",
+                        side_effect=RuntimeError("boom")):
+            self.assertEqual(run_job(j), "failed")
+        job = self.get(j)
+        self.assertEqual((job["status"], job["error"]), ("failed", "runner error: boom"))
+
+    def test_unknown_job(self):
+        with self.assertRaises(LookupError):
+            run_job("j99")
+
+
+class ProcessTests(RunnerTestCase):
+    def test_pid_alive(self):
+        self.assertTrue(pid_alive(os.getpid()))
+        self.assertFalse(pid_alive(999999999))
+        zombie = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.assertTrue(wait_for(lambda: not pid_alive(zombie.pid), 5))
+        zombie.wait()
+
+    def test_spawn_runner(self):
+        j = self.job()
+        pid = spawn_runner(j)
+        self.assertIsInstance(pid, int)
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
+        self.assertEqual(self.get(j)["pid"], pid)
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+
+    def test_spawn_runner_from_another_directory(self):
+        j = self.job()
+        old = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old)
+        spawn_runner(j)
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
+
+    def test_cancel(self):
+        os.environ["FAKE_DELAY"] = "5"
+        j = self.job()
+        pid = spawn_runner(j)
+        self.addCleanup(kill_quietly, pid)
+        self.assertTrue(wait_for(lambda: self.fakes_alive(), 5))
+        self.assertEqual(self.get(j)["status"], "running")
+        os.kill(pid, signal.SIGTERM)
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] == "cancelled", 8))
+        self.assertEqual(self.fakes_alive(), [])
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+
+    def test_entry_point_unknown_job(self):
+        out = subprocess.run([sys.executable, "-m", "triolib.runner", "j99"], cwd=REPO,
+                             capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(len(out.stderr.strip().splitlines()), 1)
+        self.assertIn("j99", out.stderr)

@@ -1,0 +1,122 @@
+"""Stand-in for the claude, codex and antigravity CLIs in tests.
+
+Run as `fake_tool.py <tool> <args...>`. Driven entirely by the environment:
+FAKE_FIXTURE replays a recorded file; otherwise a reply is synthesized from
+FAKE_REPLIES in the tool's own event shapes. FAKE_DELAY, FAKE_EXIT,
+FAKE_STDERR and FAKE_MCP_LIST tune the call. Every call is logged to FAKE_LOG.
+"""
+import json
+import os
+import sys
+import time
+
+MANAGEMENT = ("mcp", "auth", "login", "usage", "--version")
+DEFAULT_REPLY = {"text": "ok", "structured": None, "fresh": 100, "output": 10}
+
+
+def log_call(tool, args):
+    path = os.environ.get("FAKE_LOG")
+    if not path:
+        return
+    entry = {"tool": tool, "argv": args, "cwd": os.getcwd(),
+             "env": {k: v for k, v in os.environ.items() if k.startswith("TRIO_")}}
+    with open(path, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def prompt_of(tool, args):
+    if tool == "codex":
+        return args[-1] if args else ""
+    if "-p" in args and args.index("-p") + 1 < len(args):
+        return args[args.index("-p") + 1]
+    return ""
+
+
+def pick_reply(prompt):
+    replies = json.loads(os.environ.get("FAKE_REPLIES") or "[]")
+    entry = next((e for e in replies if e.get("match", "") in prompt), {})
+    reply = {**DEFAULT_REPLY, **entry}
+    if "text" not in entry and reply["structured"] is not None:
+        reply["text"] = json.dumps(reply["structured"])
+    return reply
+
+
+def claude_events(reply, sid):
+    usage = {"input_tokens": reply["fresh"], "output_tokens": reply["output"]}
+    result = {"type": "result", "subtype": "success", "is_error": False,
+              "result": reply["text"], "session_id": sid, "usage": usage}
+    if reply["structured"] is not None:
+        result["structured_output"] = reply["structured"]
+    return [
+        {"type": "system", "subtype": "init", "session_id": sid},
+        {"type": "assistant", "session_id": sid,
+         "message": {"id": "msg_fake_1", "role": "assistant", "usage": usage,
+                     "content": [{"type": "text", "text": reply["text"]}]}},
+        result,
+    ]
+
+
+def codex_events(reply, sid):
+    # codex has no separate structured field: the final message is the JSON
+    return [
+        {"type": "thread.started", "thread_id": sid},
+        {"type": "turn.started"},
+        {"type": "item.completed",
+         "item": {"id": "item_0", "type": "agent_message", "text": reply["text"]}},
+        {"type": "turn.completed",
+         "usage": {"input_tokens": reply["fresh"], "cached_input_tokens": 0,
+                   "output_tokens": reply["output"]}},
+    ]
+
+
+def antigravity_events(reply, sid):
+    usage = {"input_tokens": reply["fresh"], "output_tokens": reply["output"],
+             "cache_read_tokens": 0}
+    step = {"conversation_id": sid, "step_index": 1, "step_type": "agent_response"}
+    result = {"conversation_id": sid, "status": "SUCCESS", "response": reply["text"],
+              "usage": usage}
+    if reply["structured"] is not None:
+        result["structured_output"] = reply["structured"]
+    return [
+        {"event": "init", "conversation_id": sid, "init": {"cwd": os.getcwd()}},
+        {"event": "step_update",
+         "step_update": {**step, "state": "ACTIVE", "text_delta": reply["text"]}},
+        {"event": "step_update", "step_update": {**step, "state": "DONE", "usage": usage}},
+        {"event": "result", "result": result},
+    ]
+
+
+EVENTS = {"claude": claude_events, "codex": codex_events,
+          "antigravity": antigravity_events}
+
+
+def main(tool, args):
+    log_call(tool, args)
+    if args and args[0] in MANAGEMENT:
+        if os.environ.get("FAKE_MCP_LIST"):
+            print("trio")
+        return 0
+
+    if os.environ.get("FAKE_STDERR"):
+        sys.stderr.write(os.environ["FAKE_STDERR"] + "\n")
+        sys.stderr.flush()
+
+    fixture = os.environ.get("FAKE_FIXTURE")
+    if fixture:
+        with open(fixture) as f:
+            lines = f.read().splitlines()
+    else:
+        reply = pick_reply(prompt_of(tool, args))
+        lines = [json.dumps(e) for e in EVENTS[tool](reply, f"fake-{tool}-1")]
+
+    delay = float(os.environ.get("FAKE_DELAY") or 0)
+    for line in lines:
+        if delay:
+            time.sleep(delay)
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    return int(os.environ.get("FAKE_EXIT") or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1], sys.argv[2:]))

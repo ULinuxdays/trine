@@ -1,0 +1,243 @@
+"""One delegated job: start the tool headless, meter it, enforce its limits, record the result.
+
+`run_job` is the body and is safe to call in-process. `python3 -m triolib.runner <job_id>`
+is the detached process `spawn_runner` starts; it turns SIGTERM into a cancel request.
+"""
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import paths
+from .adapters import JobSpec, ParseState, get_adapter
+from .config import load_config
+from .store import Store
+from .usage import Usage
+
+NOTES_MARKER = "NOTES FOR TEAMMATES:"
+GRACE_SECONDS = 5.0   # SIGTERM to SIGKILL when stopping a tool
+TICK_SECONDS = 0.05   # how often limits are checked while the tool is quiet
+_EOF = object()
+
+
+def notes_from(text: str) -> str:
+    if NOTES_MARKER in text:
+        return text.rsplit(NOTES_MARKER, 1)[1].strip()
+    return text[:400]
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[-1].split()[0] not in ("Z", "X")
+
+
+def spawn_runner(job_id: str) -> int:
+    env = dict(os.environ)
+    package_parent = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (package_parent, env.get("PYTHONPATH")) if p)
+    proc = subprocess.Popen([sys.executable, "-m", "triolib.runner", str(job_id)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+    threading.Thread(target=proc.wait, daemon=True).start()   # reap: no zombie in the caller
+    return proc.pid
+
+
+def run_job(job_id: str, cancel: "threading.Event | None" = None) -> str:
+    """Run one job to a terminal status and return it. Setting `cancel` stops the tool."""
+    store = Store()
+    try:
+        job = store.get_job(job_id)
+        if job is None:
+            raise LookupError(f"unknown job {job_id!r}")
+        store.update_job(job_id, status="running", pid=os.getpid(), started=time.time())
+        try:
+            return _Job(store, job, cancel or threading.Event()).run()
+        except Exception as e:
+            store.update_job(job_id, status="failed", error=f"runner error: {e}",
+                             finished=time.time())
+            return "failed"
+    finally:
+        store.close()
+
+
+class _Job:
+    def __init__(self, store: Store, job: dict, cancel: threading.Event):
+        self.store, self.job, self.cancel = store, job, cancel
+        self.id, self.tool = job["id"], job["tool"]
+        self.adapter = get_adapter(self.tool)
+        self.state = ParseState()
+        self.usage = Usage()
+        self.base = Usage()   # what a resumed cumulative session had already counted
+        if self.adapter.cumulative and job["parent"]:
+            parent = store.get_job(job["parent"])
+            self.base = (parent and parent["session_total"]) or Usage()
+
+    def run(self) -> str:
+        cfg = load_config()
+        tool_cfg = cfg["tools"][self.tool]
+        self.weight = cfg["weights"].get(self.tool, 1.0)
+        self.deadline = time.monotonic() + cfg["job_timeout_minutes"] * 60
+        cwd = self.store.get_run(self.job["run_id"])["cwd"]
+        bin = tool_cfg["bin"]
+
+        spec = JobSpec(prompt=self.job["prompt"], tier=self.job["tier"],
+                       read_only=self.job["read_only"], session_id=self.job["session_id"],
+                       schema=self.job["schema"],
+                       model=tool_cfg.get("models", {}).get(self.job["tier"]))
+        if spec.schema is not None:
+            schema_file = paths.schema_path(self.id)
+            schema_file.write_text(json.dumps(spec.schema))
+            spec.schema_file = str(schema_file)
+
+        env = dict(os.environ, TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
+                   TRIO_DEPTH=str(int(os.environ.get("TRIO_DEPTH") or 0) + 1))
+        err_file = paths.err_path(self.id)
+        try:
+            with open(err_file, "wb") as err:
+                proc = subprocess.Popen(self.adapter.command(bin, spec), cwd=cwd, env=env,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=err, start_new_session=True)
+        except FileNotFoundError as e:
+            where = f"working folder '{cwd}' " if e.filename == cwd else ""
+            return self.finish("failed", f"cannot run '{bin}': {where}not found", ran=False)
+        except OSError as e:
+            return self.finish("failed", f"cannot run '{bin}': {e.strerror}", ran=False)
+
+        try:
+            stopped = self.pump(proc)
+        finally:
+            if proc.poll() is None:   # an exception escaped the pump: never leave the tool behind
+                stop_tool(proc)
+            proc.stdout.close()
+        if stopped:
+            return self.finish(stopped)
+        return self.finish(*self.outcome(proc.returncode, err_file))
+
+    def pump(self, proc) -> "str | None":
+        """Feed output until the tool exits; a stop status if a limit or cancel ended it."""
+        lines: queue.Queue = queue.Queue()
+        reader = threading.Thread(target=_read_lines, args=(proc.stdout, lines), daemon=True)
+        reader.start()
+        eof = False
+        with open(paths.log_path(self.id), "a") as log:
+            while True:
+                reason = self.stop_reason()
+                if reason:
+                    stop_tool(proc)
+                    reader.join(1)
+                    return reason
+                if eof:
+                    if proc.poll() is not None:
+                        return None
+                    time.sleep(TICK_SECONDS)
+                    continue
+                try:
+                    line = lines.get(timeout=TICK_SECONDS)
+                except queue.Empty:
+                    continue
+                if line is _EOF:
+                    eof = True
+                    continue
+                log.write(line if line.endswith("\n") else line + "\n")
+                log.flush()
+                self.adapter.feed(self.state, line)
+                self.save_usage()
+
+    def stop_reason(self) -> "str | None":
+        if self.cancel.is_set():
+            return "cancelled"
+        if time.monotonic() > self.deadline:
+            return "timed_out"
+        cap = self.job["cap"] or 0
+        if cap > 0 and not self.state.finished \
+                and round(self.weight * self.usage.counted()) > cap:
+            return "stopped_over_cap"
+        return None
+
+    def save_usage(self) -> None:
+        usage = self.state.usage.minus(self.base) if self.adapter.cumulative else self.state.usage
+        if usage != self.usage:
+            self.usage = usage
+            self.store.update_job(self.id, usage=usage)
+
+    def outcome(self, returncode: int, err_file: Path) -> "tuple[str, str]":
+        if returncode == 0 and not self.state.error and self.state.text.strip():
+            return "done", ""
+        stderr = err_file.read_text(errors="replace").strip()
+        if self.state.error:
+            return "failed", self.state.error
+        if stderr:
+            return "failed", stderr[-500:]
+        if returncode != 0:
+            return "failed", f"exit code {returncode}"
+        return "failed", "no answer in output"
+
+    def finish(self, status: str, error: str = "", ran: bool = True) -> str:
+        text = self.state.text
+        usage = self.usage
+        if ran and usage.counted() == 0:
+            usage = Usage(len(self.job["prompt"]) // 4, usage.cached, len(text) // 4, True)
+        fields = dict(status=status, error=error, result=text, usage=usage,
+                      structured=self.state.structured,
+                      session_id=self.state.session_id or self.job["session_id"],
+                      finished=time.time())
+        if self.adapter.cumulative and ran:
+            fields["session_total"] = self.state.usage
+        if text.strip():
+            self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes_from(text))
+        self.store.update_job(self.id, **fields)
+        return status
+
+
+def _read_lines(stream, lines: queue.Queue) -> None:
+    try:
+        for raw in stream:
+            lines.put(raw.decode("utf-8", errors="replace"))
+    except (OSError, ValueError):
+        pass   # the stream was closed under us after the tool was stopped
+    finally:
+        lines.put(_EOF)
+
+
+def stop_tool(proc: subprocess.Popen) -> None:
+    """SIGTERM the tool's process group, SIGKILL it after the grace period, then reap it."""
+    _signal_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _signal_group(proc, signal.SIGKILL)
+        proc.wait()
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1:
+        print("usage: python3 -m triolib.runner <job_id>", file=sys.stderr)
+        return 2
+    cancel = threading.Event()
+    signal.signal(signal.SIGTERM, lambda signum, frame: cancel.set())
+    try:
+        run_job(argv[0], cancel)
+    except LookupError as e:
+        print(f"trio runner: {e.args[0]}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
