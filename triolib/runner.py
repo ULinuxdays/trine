@@ -24,6 +24,7 @@ from .usage import Usage
 
 NOTES_MARKER = "NOTES FOR TEAMMATES:"
 GRACE_SECONDS = 5.0   # SIGTERM to SIGKILL when stopping a tool
+EXIT_GRACE_SECONDS = 10.0   # after its final event, how long the tool has to exit by itself
 TICK_SECONDS = 0.05   # how often limits are checked while the tool is quiet
 DRAIN_SECONDS = 1.0   # after the tool exits, how long to keep reading output still in the pipe
 ASK_AGAIN = ("Your last tool call was refused ({actions}): a headless job cannot be asked to "
@@ -196,13 +197,15 @@ class _Job:
             raise _NotStarted(f"cannot run '{self.bin}': {where}not found")
         except OSError as e:
             raise _NotStarted(f"cannot run '{self.bin}': {e.strerror}")
+        self.lingered = False
         try:
             stopped = self.pump(proc)
         finally:
             if proc.poll() is None:   # an exception escaped the pump: never leave the tool behind
                 stop_tool(proc)
             proc.stdout.close()   # safe: nothing else reads it, and close never waits for the writer
-        self.returncode = proc.returncode
+        # A tool stopped for lingering after its final answer is judged by that answer.
+        self.returncode = 0 if self.lingered else proc.returncode
         return stopped
 
     def refused(self) -> bool:
@@ -229,7 +232,7 @@ class _Job:
         a detached grandchild may hold stdout open long after the tool itself is gone.
         """
         fd = proc.stdout.fileno()
-        pending, eof, exited = b"", False, None
+        pending, eof, exited, answered = b"", False, None, None
         with selectors.DefaultSelector() as sel, open(paths.log_path(self.id), "a") as log:
             sel.register(fd, selectors.EVENT_READ)
             while True:
@@ -241,6 +244,12 @@ class _Job:
                     exited = exited or time.monotonic()
                     if eof or time.monotonic() - exited > DRAIN_SECONDS:
                         break
+                elif self.state.finished:
+                    answered = answered or time.monotonic()
+                    if time.monotonic() - answered > EXIT_GRACE_SECONDS:
+                        stop_tool(proc)   # it gave its final answer but does not exit
+                        self.lingered = True
+                        continue
                 if eof:
                     time.sleep(TICK_SECONDS)
                     continue
@@ -338,13 +347,28 @@ def tool_environment(environ, **extra) -> dict:
 
 
 def stop_tool(proc: subprocess.Popen) -> None:
-    """SIGTERM the tool's process group, SIGKILL it after the grace period, then reap it."""
+    """SIGTERM the tool's process group, then SIGKILL the group, then reap the tool.
+
+    The SIGKILL comes once the tool has exited or the grace period is over, and always:
+    a member of the group that ignored SIGTERM must not outlive the tool. The tool is
+    reaped only after it, so its pid (the group's id) cannot have been reused meanwhile.
+    """
     _signal_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + GRACE_SECONDS
+    while not _exited(proc) and time.monotonic() < deadline:
+        time.sleep(TICK_SECONDS)
+    _signal_group(proc, signal.SIGKILL)
+    proc.wait()
+
+
+def _exited(proc: subprocess.Popen) -> bool:
+    """Whether the tool has exited, without reaping it."""
+    if proc.returncode is not None:
+        return True
     try:
-        proc.wait(GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        _signal_group(proc, signal.SIGKILL)
-        proc.wait()
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
 
 
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:

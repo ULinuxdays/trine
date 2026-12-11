@@ -1,3 +1,4 @@
+import stat
 import unittest
 
 from helpers import TrioTestCase
@@ -121,6 +122,19 @@ class PathTests(TrioTestCase):
         self.assertTrue((self.home / "logs").is_dir())
         self.assertEqual(paths.err_path("j1").name, "j1.err")
         self.assertEqual(paths.schema_path("j1").name, "j1.schema.json")
+
+    def test_new_state_and_logs_folders_are_private(self):
+        paths.log_path("j1")
+        for folder in (self.home, self.home / "logs"):
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
+
+    def test_existing_folders_keep_their_mode(self):
+        (self.home / "logs").mkdir(parents=True)
+        for folder in (self.home, self.home / "logs"):
+            folder.chmod(0o755)
+        paths.log_path("j1")
+        for folder in (self.home, self.home / "logs"):
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o755, folder)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import json
 
 from triolib.usage import Usage
-from .base import Adapter, JobSpec, ParseState, as_int, dash_safe
+from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id
 
 
 def _usage(u: dict) -> Usage:
@@ -30,7 +30,7 @@ class ClaudeAdapter(Adapter):
     def handle(self, state: ParseState, event: dict) -> None:
         kind = event.get("type")
         if isinstance(event.get("session_id"), str) and kind in ("system", "result"):
-            state.session_id = event["session_id"]
+            state.session_id = checked_session_id(event["session_id"])
         if kind == "assistant":
             message = event.get("message")
             if not isinstance(message, dict):

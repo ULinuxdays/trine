@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import dataclass, field
 
 from triolib.usage import Usage
@@ -61,3 +62,14 @@ def dash_safe(prompt: str) -> str:
 
 def as_int(value) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
+
+
+def checked_session_id(value) -> "str | None":
+    """A session id from the tool's output, or None unless it is plainly one.
+
+    It goes back onto a command line, so nothing that could read as an option or hold spaces.
+    """
+    return value if isinstance(value, str) and _SESSION_ID.fullmatch(value) else None

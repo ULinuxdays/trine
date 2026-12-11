@@ -138,7 +138,12 @@ class _Engine:
         if not isinstance(v, dict) or not isinstance(v.get("ok"), bool):
             raise _Stop("checker returned no verdict")
         issues = [str(i) for i in as_list(v.get("issues"))]
-        said = "ok" if v["ok"] else f"{len(issues)} issue(s): {'; '.join(issues)[:200]}"
+        if v["ok"]:
+            said = "ok"
+        elif issues:
+            said = f"{len(issues)} issue(s): {'; '.join(issues)[:200]}"
+        else:
+            said = "not ok (no issues listed)"
         self.out(f"{job['id']} verdict: {said}")
         return {"ok": v["ok"], "issues": issues}
 
@@ -171,7 +176,7 @@ class _Engine:
         first_check = check["id"]
         verdict = self.verdict(check)
         rounds = self.run["review_rounds"]
-        while not verdict["ok"] and rounds > 0:
+        while not verdict["ok"] and verdict["issues"] and rounds > 0:
             rounds -= 1
             issues = "\n".join(f"- {i}" for i in verdict["issues"])
             redo = self.one(lambda: self.reply(
@@ -186,7 +191,8 @@ class _Engine:
         if verdict["ok"]:
             return self.best
         self.unresolved = True
-        return f"{self.best}\n\nUnresolved: {'; '.join(verdict['issues'])}"
+        said = "; ".join(verdict["issues"]) or "the checker did not approve and listed no issues"
+        return f"{self.best}\n\nUnresolved: {said}"
 
     # -- council
 
@@ -224,7 +230,8 @@ class _Engine:
         limit = 2 * len(workers)
         good, turn = [], 0
         for t in tasks if isinstance(tasks, list) else []:
-            if not isinstance(t, dict) or not isinstance(t.get("task"), str):
+            if not isinstance(t, dict) or not isinstance(t.get("task"), str) \
+                    or not t["task"].strip():
                 continue
             try:
                 tool = canonical_tool(t.get("tool"))
@@ -243,7 +250,8 @@ class _Engine:
         m, workers = self.run["manager"], self.run["workers"]
         plan = self.one(lambda: self.start(
             m, f"Plan this task as a list of jobs for your workers ({', '.join(workers)}). "
-               f"Each job needs a tool and a self-contained task.\n\nThe task:\n{self.task}",
+               f"Each job needs a tool and a self-contained task. Give at most "
+               f"{2 * len(workers)} jobs; more are dropped.\n\nThe task:\n{self.task}",
             role="manager", schema=PLAN_SCHEMA))
         structured = plan.get("structured")
         tasks = self.clean_tasks(structured.get("tasks") if isinstance(structured, dict) else None)
@@ -264,6 +272,8 @@ class _Engine:
         rounds = self.run["review_rounds"]
         review = self.review(plan["id"], threads, owner)
         while not review["done"] and rounds > 0:
+            if not review["followups"] and not review["new_tasks"]:
+                break
             rounds -= 1
             steps = []
             for root, message in review["followups"]:
@@ -278,8 +288,11 @@ class _Engine:
             review = self.review(plan["id"], threads, owner)
         if review["done"]:
             return self.best
-        self.out("the manager did not mark the work done; no review rounds left")
         self.unresolved = True
+        if not review["followups"] and not review["new_tasks"]:
+            return f"{self.best}\nUnresolved: the manager did not accept the work and gave " \
+                   "nothing more to do"
+        self.out("the manager did not mark the work done; no review rounds left")
         return (f"{self.best}\nUnresolved: the manager still wanted {len(review['followups'])} "
                 f"follow-ups and {len(review['new_tasks'])} new tasks when the review rounds ran out")
 
@@ -302,13 +315,17 @@ class _Engine:
             raise _Stop("manager returned no review")
         self.best = r["summary"] if isinstance(r.get("summary"), str) else ""
         merged = {}    # thread -> follow-up messages, in the order given
+        skipped = 0
         for f in as_list(r.get("followups")):
             root = owner.get(f.get("job")) if isinstance(f, dict) and isinstance(f.get("job"), str) \
-                and isinstance(f.get("message"), str) else None
+                and isinstance(f.get("message"), str) and f["message"].strip() else None
             if root is None:
-                self.out(f"skipped a follow-up that is malformed or names an unknown job: {f}")
+                skipped += 1
             else:
                 merged.setdefault(root, []).append(f["message"])
+        if skipped:   # a count only: the items are untrusted model output
+            self.out(f"skipped {skipped} follow-up(s) that were blank, malformed or named an "
+                     "unknown job")
         cleaned = {"done": r["done"],
                    "followups": [(root, "\n\n".join(m)) for root, m in merged.items()],
                    "new_tasks": self.clean_tasks(r.get("new_tasks"))}

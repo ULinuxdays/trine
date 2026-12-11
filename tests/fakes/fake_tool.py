@@ -5,7 +5,10 @@ FAKE_FIXTURE replays a recorded file; otherwise a reply is synthesized from
 FAKE_REPLIES in the tool's own event shapes. FAKE_DELAY, FAKE_EXIT,
 FAKE_STDERR and FAKE_MCP_LIST tune the call; management commands (mcp, auth,
 login, usage, --version) honour FAKE_EXIT and FAKE_STDERR too. FAKE_GRANDCHILD=<seconds> first
-starts a detached child (own session) that inherits stdout and sleeps that long. Every call is logged to FAKE_LOG.
+starts a detached child (own session) that inherits stdout and sleeps that long;
+FAKE_STUBBORN_CHILD=<seconds> starts a child in the tool's own process group that ignores
+SIGTERM and sleeps that long; FAKE_LINGER=<seconds> sleeps after the last line before
+exiting. Every call is logged to FAKE_LOG.
 FAKE_DENY=<action> makes antigravity's first call play a refused tool call (an empty answer with
 denied_actions, exit 0, the headless notice on stderr) and answer normally on a call that carries
 --conversation; FAKE_DENY=always:<action> refuses every call. A refused call exits 0 whatever
@@ -142,6 +145,13 @@ def main(tool, args):
         reply = pick_reply(prompt_of(tool, args))
         lines = [json.dumps(e) for e in EVENTS[tool](reply, f"fake-{tool}-1")]
 
+    if os.environ.get("FAKE_STUBBORN_CHILD"):
+        subprocess.Popen([sys.executable, "-c", "import signal, sys, time; "
+                          "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                          "print('ready', flush=True); time.sleep(float(sys.argv[1]))",
+                          os.environ["FAKE_STUBBORN_CHILD"], "fake-stubborn"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).stdout.readline()
+
     if os.environ.get("FAKE_GRANDCHILD"):
         subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[1]))",
                           os.environ["FAKE_GRANDCHILD"], "fake-grandchild"],
@@ -153,6 +163,7 @@ def main(tool, args):
             time.sleep(delay)
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
+    time.sleep(float(os.environ.get("FAKE_LINGER") or 0))
     return 0 if action and not fixture else int(os.environ.get("FAKE_EXIT") or 0)
 
 

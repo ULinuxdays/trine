@@ -87,6 +87,8 @@ def shape(fake):
 
 
 OK = {"ok": True, "issues": []}
+NO_ISSUES = "the checker did not approve and listed no issues"
+NOTHING_TO_DO = "the manager did not accept the work and gave nothing more to do"
 BAD = {"ok": False, "issues": ["typo"]}
 
 
@@ -326,15 +328,25 @@ class MalformedOutputTests(unittest.TestCase):
         return r["summary"]
 
     def test_issue_shapes(self):
-        self.assertTrue(self.pair_summary(5).endswith("Unresolved: "))
-        self.assertTrue(self.pair_summary("typo").endswith("Unresolved: "))
+        self.assertTrue(self.pair_summary(5).endswith(f"Unresolved: {NO_ISSUES}"))
+        self.assertTrue(self.pair_summary("typo").endswith(f"Unresolved: {NO_ISSUES}"))
         self.assertTrue(self.pair_summary([1]).endswith("Unresolved: 1"))
         self.assertIn("Unresolved: {'a': 1}", self.pair_summary([{"a": 1}]))
 
     def test_issue_shapes_on_send_back(self):
-        _, r, _ = go("pair", [job("v1"), job("", structured={"ok": False, "issues": 5}),
-                              job("v2"), job("", structured=OK)])
-        self.assertEqual((r["status"], r["summary"]), ("done", "v2"))
+        fake, r, lines = go("pair", [job("v1"), job("", structured={"ok": False, "issues": 5}),
+                                     job("v2"), job("", structured=OK)])
+        self.assertEqual(len(fake.calls), 2)   # nothing to send back
+        self.assertEqual((r["status"], r["summary"], r["unresolved"]),
+                         ("done", f"v1\n\nUnresolved: {NO_ISSUES}", True))
+        self.assertIn("j2 verdict: not ok (no issues listed)", lines)
+
+    def test_no_issues_after_a_send_back(self):
+        fake, r, lines = go("pair", [job("v1"), job("", structured=BAD), job("v2"),
+                                     job("", structured={"ok": False, "issues": []})], rounds=3)
+        self.assertEqual(len(fake.calls), 4)
+        self.assertEqual((r["summary"], r["unresolved"]), (f"v2\n\nUnresolved: {NO_ISSUES}", True))
+        self.assertIn("j4 verdict: not ok (no issues listed)", lines)
 
     def test_lead_review_shapes(self):
         bad = [
@@ -356,6 +368,46 @@ class MalformedOutputTests(unittest.TestCase):
             _, r, _ = go("lead", script, rounds=1)
             self.assertEqual(r["status"], "done", fields)
             self.assertIsInstance(r["summary"], str)
+
+
+class LeadNothingToDoTests(unittest.TestCase):
+    def test_blank_followups_and_tasks_start_nothing(self):
+        script = [plan(("codex", "a"), ("codex", "  "), ("antigravity", "")), job("ra"),
+                  review(False, "w", followups=[{"job": "j2", "message": "  "},
+                                                {"job": "j2", "message": "fix it"}],
+                         new_tasks=[("codex", "\n"), ("codex", "c")]),
+                  job("ra2"), job("rc"), review()]
+        fake, r, _ = go("lead", script, rounds=1)
+        work = [(c["method"], c["text"]) for c in fake.calls if c["schema"] is None]
+        self.assertEqual(work, [("start", "a"), ("reply", "fix it"), ("start", "c")])
+        self.assertEqual(r["status"], "done")
+
+    def test_skipped_followups_are_counted_not_shown(self):
+        script = [plan(("codex", "a")), job("ra"),
+                  review(False, "w", followups=[{"job": "nope", "message": "SECRET"},
+                                                {"job": "j2", "message": " "}, "junk",
+                                                {"job": "j2", "message": "go"}]),
+                  job("ra2"), review()]
+        _, _, lines = go("lead", script)
+        self.assertIn("skipped 3 follow-up(s) that were blank, malformed or named an unknown job",
+                      lines)
+        self.assertFalse([x for x in lines if "SECRET" in x or "junk" in x], lines)
+
+    def test_plan_prompt_gives_the_limit(self):
+        fake, _, _ = go("lead", [plan(("codex", "a")), job("ra"), review()])
+        self.assertIn("Give at most 4 jobs; more are dropped.", fake.calls[0]["text"])
+
+    def test_not_done_with_nothing_to_start_ends_unresolved(self):
+        for rounds in (0, 2):
+            script = [plan(("codex", "a")), job("ra"),
+                      review(False, "wip", followups=[{"job": "j2", "message": ""}]),
+                      review()]
+            fake, r, lines = go("lead", script, rounds=rounds)
+            self.assertEqual(len(fake.calls), 3, rounds)   # plan, worker, one review
+            self.assertEqual((r["status"], r["summary"], r["unresolved"]),
+                             ("done", f"wip\nUnresolved: {NOTHING_TO_DO}", True))
+            self.assertNotIn("the manager did not mark the work done; no review rounds left",
+                             lines)
 
 
 class SameThreadFollowupTests(unittest.TestCase):

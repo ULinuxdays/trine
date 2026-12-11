@@ -16,7 +16,7 @@ def state_home() -> Path:
 def state_dir() -> Path:
     d = state_home()
     try:
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)   # an existing folder keeps its mode
     except OSError as e:
         raise StateError(d, e.strerror or e) from None
     return d
@@ -34,7 +34,7 @@ def db_path() -> Path:
 def _job_file(job_id, suffix: str) -> Path:
     logs = state_dir() / "logs"
     try:
-        logs.mkdir(parents=True, exist_ok=True)
+        logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as e:
         raise StateError(state_home(), e.strerror or e) from None
     return logs / f"{job_id}{suffix}"

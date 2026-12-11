@@ -526,6 +526,54 @@ class RefusalTests(RunnerTestCase):
         self.assertEqual(self.get(j)["result"], "done\nNOTES FOR TEAMMATES:\nport 9")
 
 
+class ExitGraceTests(RunnerTestCase):
+    """A tool that has given its final answer but does not exit."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["FAKE_LINGER"] = "30"
+
+    def test_default_grace(self):
+        self.assertEqual(runner.EXIT_GRACE_SECONDS, 10.0)
+
+    def test_lingering_tool_is_stopped_and_judged_by_its_answer(self):
+        self.config(top="job_timeout_minutes = 0.05\n")   # 3 s
+        j = self.job()
+        started = time.monotonic()
+        with mock.patch.object(runner, "EXIT_GRACE_SECONDS", 0.3):
+            self.assertEqual(run_job(j), "done")
+        self.assertLess(time.monotonic() - started, 2.5)
+        job = self.get(j)
+        self.assertEqual((job["result"], job["error"], job["usage"]), ("ok", "", Usage(100, 0, 10)))
+        self.assertEqual(self.fakes_alive(), [])
+
+    def test_time_limit_applies_during_the_grace(self):
+        self.config(top="job_timeout_minutes = 0.005\n")   # 0.3 s, inside the 10 s grace
+        self.assertEqual(run_job(self.job()), "timed_out")
+
+    def test_cancel_applies_during_the_grace(self):
+        cancel = threading.Event()
+        timer = threading.Timer(0.5, cancel.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        started = time.monotonic()
+        self.assertEqual(run_job(self.job(), cancel), "cancelled")
+        self.assertLess(time.monotonic() - started, 5)
+
+
+class StopToolTests(RunnerTestCase):
+    def kill_stubborn(self):
+        for pid in self.fakes_alive(b"fake-stubborn"):
+            kill_quietly(pid)
+
+    def test_stop_kills_a_child_that_ignores_sigterm(self):
+        os.environ.update(FAKE_STUBBORN_CHILD="30", FAKE_DELAY="5")
+        self.addCleanup(self.kill_stubborn)
+        self.config(top="job_timeout_minutes = 0.01\n")   # 0.6 s
+        self.assertEqual(run_job(self.job()), "timed_out")
+        self.assertEqual(self.fakes_alive(b"fake-stubborn"), [])
+
+
 class GuardTests(RunnerTestCase):
     def test_job_not_queued_is_left_alone(self):
         for status in ("cancelled", "done"):

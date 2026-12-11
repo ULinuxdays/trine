@@ -1,7 +1,8 @@
 import os
 
 FAKE_ENV = ("FAKE_FIXTURE", "FAKE_REPLIES", "FAKE_DELAY", "FAKE_EXIT",
-            "FAKE_STDERR", "FAKE_MCP_LIST", "FAKE_GRANDCHILD")
+            "FAKE_STDERR", "FAKE_MCP_LIST", "FAKE_GRANDCHILD", "FAKE_STUBBORN_CHILD",
+            "FAKE_LINGER")
 
 
 def isolate_fake_env(test):

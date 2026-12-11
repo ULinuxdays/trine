@@ -212,6 +212,55 @@ class MalformedLineTests(unittest.TestCase):
                         self.fail(f"{tool} raised {exc!r} on {json.dumps(mutated)[:200]}")
 
 
+def feed(tool, *events):
+    adapter, state = get_adapter(tool), ParseState()
+    for event in events:
+        adapter.feed(state, json.dumps(event))
+    return state
+
+
+SESSION_EVENTS = {
+    "claude": lambda sid: [{"type": "system", "subtype": "init", "session_id": sid}],
+    "codex": lambda sid: [{"type": "thread.started", "thread_id": sid}],
+    "antigravity": lambda sid: [{"event": "init", "conversation_id": sid}],
+}
+
+
+class SessionIdTests(unittest.TestCase):
+    def test_good_ids_are_kept(self):
+        for tool, events in SESSION_EVENTS.items():
+            for sid in ("bd7a1ed1-058c-4562-b67e-0f5251380d3c", "a", "x.y_z:9", "A" * 200):
+                self.assertEqual(feed(tool, *events(sid)).session_id, sid, (tool, sid))
+
+    def test_odd_ids_are_treated_as_none(self):
+        for tool, events in SESSION_EVENTS.items():
+            for sid in ("-rf", "--help", "a b", "", "a\nb", "_x", "A" * 201, "x/y", "é"):
+                self.assertIsNone(feed(tool, *events(sid)).session_id, (tool, sid))
+
+    def test_claude_result_session_is_checked_too(self):
+        state = feed("claude", {"type": "result", "result": "ok", "session_id": "-x"})
+        self.assertIsNone(state.session_id)
+
+
+class CodexErrorTests(unittest.TestCase):
+    ANSWER = {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}
+    DONE = {"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 1}}
+    ERROR = {"type": "error", "message": "Reconnecting... 1/5"}
+
+    def test_completed_turn_with_an_answer_clears_an_earlier_error(self):
+        state = feed("codex", self.ERROR, self.ANSWER, self.DONE)
+        self.assertIsNone(state.error)
+        self.assertEqual(state.text, "done")
+
+    def test_error_stands_without_an_answer(self):
+        state = feed("codex", self.ERROR, self.DONE)
+        self.assertEqual(state.error, "Reconnecting... 1/5")
+
+    def test_error_after_the_turn_stands(self):
+        state = feed("codex", self.ANSWER, self.DONE, self.ERROR)
+        self.assertEqual(state.error, "Reconnecting... 1/5")
+
+
 class CommandTests(unittest.TestCase):
     def doing(self, **kw):
         return JobSpec("do it", "high", False, **kw)

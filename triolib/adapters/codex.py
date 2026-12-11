@@ -1,7 +1,7 @@
 import json
 
 from triolib.usage import Usage
-from .base import Adapter, JobSpec, ParseState, as_int, dash_safe
+from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id
 
 
 class CodexAdapter(Adapter):
@@ -27,7 +27,7 @@ class CodexAdapter(Adapter):
     def handle(self, state: ParseState, event: dict) -> None:
         kind = event.get("type")
         if kind == "thread.started" and isinstance(event.get("thread_id"), str):
-            state.session_id = event["thread_id"]
+            state.session_id = checked_session_id(event["thread_id"])
         elif kind == "item.completed":
             item = event.get("item")
             if (isinstance(item, dict) and item.get("type") == "agent_message"
@@ -40,6 +40,8 @@ class CodexAdapter(Adapter):
                 state.structured = parsed if isinstance(parsed, dict) else None
         elif kind == "turn.completed":
             state.finished = True
+            if state.text.strip():   # an answer after an error: the error was recovered from
+                state.error = None
             u = event.get("usage")
             if isinstance(u, dict):
                 cached = as_int(u.get("cached_input_tokens"))

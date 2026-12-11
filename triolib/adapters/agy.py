@@ -1,7 +1,7 @@
 import json
 
 from triolib.usage import Usage
-from .base import Adapter, JobSpec, ParseState, as_int, dash_safe
+from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id
 
 
 class AgyAdapter(Adapter):
@@ -27,7 +27,7 @@ class AgyAdapter(Adapter):
         kind = event.get("event")
         if kind == "init":
             if isinstance(event.get("conversation_id"), str):
-                state.session_id = event["conversation_id"]
+                state.session_id = checked_session_id(event["conversation_id"])
         elif kind == "step_update":
             step = event.get("step_update")
             if isinstance(step, dict) and step.get("step_type") == "agent_response":
