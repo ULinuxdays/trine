@@ -1,0 +1,175 @@
+import json
+import unittest
+
+from helpers import FIXTURES
+from triolib.adapters import JobSpec, ParseState, get_adapter
+from triolib.usage import Usage
+
+SCHEMA = {"type": "object", "properties": {"filename": {"type": "string"}}}
+FORBIDDEN = ("--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
+             "bypassPermissions", "danger-full-access")
+
+
+def lines(name):
+    return (FIXTURES / f"{name}.jsonl").read_text().splitlines()
+
+
+def parse(tool, name, upto=None):
+    adapter, state = get_adapter(tool), ParseState()
+    for line in lines(name)[:upto]:
+        adapter.feed(state, line)
+    return state
+
+
+class FixtureTests(unittest.TestCase):
+    def test_claude_stream(self):
+        s = parse("claude", "claude-stream")
+        self.assertEqual(s.text, "ok")
+        self.assertEqual(s.session_id, "bd7a1ed1-058c-4562-b67e-0f5251380d3c")
+        self.assertEqual(s.usage, Usage(17493, 11890, 113))
+        self.assertTrue(s.finished)
+        self.assertIsNone(s.error)
+
+    def test_claude_write_and_live_usage(self):
+        s = parse("claude", "claude-write")
+        self.assertTrue(s.text.startswith("I created `probe.txt`"))
+        self.assertEqual(s.usage, Usage(12616, 36222, 133))
+        early = parse("claude", "claude-write", upto=-1)
+        self.assertGreater(early.usage.counted(), 0)
+        self.assertFalse(early.finished)
+        self.assertTrue(early.text.startswith("I created `probe.txt`"))
+
+    def test_claude_resume_schema(self):
+        s = parse("claude", "claude-resume-schema")
+        self.assertEqual(s.structured, {"filename": "probe.txt"})
+        self.assertEqual(s.usage, Usage(25722, 25563, 169))
+
+    def test_codex_exec(self):
+        s = parse("codex", "codex-exec")
+        self.assertEqual(s.text, "ok")
+        self.assertEqual(s.session_id, "01a265b1-fc60-72b2-b6bf-e6b096ea7d81")
+        self.assertEqual(s.usage, Usage(3313, 11392, 5))
+        self.assertTrue(s.finished)
+
+    def test_codex_write(self):
+        s = parse("codex", "codex-write")
+        self.assertEqual(s.text, "Created `probe.txt` containing exactly `hi`.")
+        self.assertEqual(s.usage, Usage(2162, 24576, 67))
+        self.assertIsNone(s.structured)
+
+    def test_codex_resume_schema(self):
+        s = parse("codex", "codex-resume-schema")
+        self.assertEqual(s.structured, {"filename": "probe.txt"})
+        self.assertEqual(s.usage, Usage(16602, 24576, 83))
+
+    def test_agy_stream(self):
+        s = parse("agy", "agy-stream")
+        self.assertEqual(s.text, "ok")
+        self.assertEqual(s.session_id, "c0c6e540-d0b1-40d3-abf5-63529f1f9690")
+        self.assertEqual(s.usage, Usage(9978, 0, 159))
+        self.assertTrue(s.finished)
+
+    def test_agy_write_and_partial_text(self):
+        s = parse("agy", "agy-write")
+        self.assertTrue(s.text.startswith("Created [probe.txt]"))
+        self.assertEqual(s.usage, Usage(12334, 7730, 223))
+        early = parse("agy", "agy-write", upto=-1)
+        self.assertFalse(early.finished)
+        self.assertTrue(early.text.startswith("Created [probe.txt]"))
+        self.assertGreater(early.usage.counted(), 0)
+
+    def test_agy_resume_schema(self):
+        s = parse("agy", "agy-resume-schema")
+        self.assertEqual(s.structured, {"filename": "probe.txt"})
+        self.assertEqual(s.usage, Usage(11956, 7672, 179))
+
+
+class RobustnessTests(unittest.TestCase):
+    def test_junk_lines_change_nothing(self):
+        for tool, name in (("claude", "claude-write"), ("codex", "codex-write"),
+                           ("agy", "agy-write")):
+            adapter, state = get_adapter(tool), ParseState()
+            for line in lines(name)[:3]:
+                adapter.feed(state, line)
+            before = (state.session_id, state.text, state.structured, state.usage,
+                      state.finished, state.error, json.dumps(state.scratch, default=str))
+            for junk in ("not json", '{"type":"brand_new"}', "[1,2]", "", "42"):
+                adapter.feed(state, junk)
+            after = (state.session_id, state.text, state.structured, state.usage,
+                     state.finished, state.error, json.dumps(state.scratch, default=str))
+            self.assertEqual(before, after, tool)
+
+    def test_errors(self):
+        state = ParseState()
+        get_adapter("claude").feed(state, json.dumps(
+            {"type": "result", "is_error": True, "result": "bad", "usage": {}}))
+        self.assertTrue(state.error)
+        state = ParseState()
+        get_adapter("codex").feed(state, '{"type":"turn.failed","error":{"message":"boom"}}')
+        self.assertEqual(state.error, "boom")
+        state = ParseState()
+        get_adapter("agy").feed(state, json.dumps(
+            {"event": "result", "result": {"status": "ERROR", "response": ""}}))
+        self.assertTrue(state.error)
+
+
+class CommandTests(unittest.TestCase):
+    def doing(self, **kw):
+        return JobSpec("do it", "high", False, **kw)
+
+    def resumed(self):
+        return JobSpec("check", "low", True, session_id="SID", schema=SCHEMA,
+                       schema_file="/tmp/s.json", model="M")
+
+    def test_claude(self):
+        a = get_adapter("claude")
+        self.assertEqual(a.command("claude", self.doing()), [
+            "claude", "-p", "do it", "--output-format", "stream-json", "--verbose",
+            "--effort", "high", "--permission-mode", "auto"])
+        self.assertEqual(a.command("claude", self.resumed()), [
+            "claude", "-p", "check", "--output-format", "stream-json", "--verbose",
+            "--effort", "low", "--permission-mode", "plan", "--model", "M",
+            "--resume", "SID", "--json-schema", json.dumps(SCHEMA)])
+
+    def test_codex(self):
+        a = get_adapter("codex")
+        self.assertEqual(a.command("codex", self.doing()), [
+            "codex", "exec", "--json", "--skip-git-repo-check", "-s", "workspace-write",
+            "-c", 'approval_policy="never"', "-c", "model_reasoning_effort=high", "do it"])
+        self.assertEqual(a.command("codex", self.resumed()), [
+            "codex", "exec", "resume", "SID", "--json", "--skip-git-repo-check",
+            "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"',
+            "-c", "model_reasoning_effort=low", "-m", "M",
+            "--output-schema", "/tmp/s.json", "check"])
+
+    def test_antigravity(self):
+        a = get_adapter("antigravity")
+        self.assertEqual(a.command("agy", self.doing()), [
+            "agy", "-p", "do it", "--output-format", "stream-json",
+            "--effort", "high", "--mode", "auto"])
+        self.assertEqual(a.command("agy", self.resumed()), [
+            "agy", "-p", "check", "--output-format", "stream-json", "--effort", "low",
+            "--mode", "plan", "--model", "M", "--conversation", "SID",
+            "--json-schema", json.dumps(SCHEMA)])
+
+    def test_dash_prompt_and_forbidden_strings(self):
+        for tool in ("claude", "codex", "antigravity"):
+            a = get_adapter(tool)
+            for spec in (JobSpec("-rf", "max", False), JobSpec("-rf", "low", True,
+                         session_id="S", schema=SCHEMA, schema_file="f", model="m")):
+                cmd = a.command("bin", spec)
+                self.assertIn("\n-rf", cmd)
+                self.assertNotIn("-rf", cmd)
+                self.assertFalse([w for w in cmd for f in FORBIDDEN if f in w])
+
+    def test_flags(self):
+        self.assertEqual(get_adapter("antigravity").name, "antigravity")
+        self.assertEqual(get_adapter("agy").name, "antigravity")
+        codex = get_adapter("codex")
+        self.assertTrue(codex.cumulative and not codex.live_usage)
+        self.assertTrue(get_adapter("claude").live_usage)
+        self.assertTrue(get_adapter("antigravity").live_usage)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,54 @@
+import json
+
+from triolib.usage import Usage
+from .base import Adapter, JobSpec, ParseState, as_int, dash_safe
+
+
+def _usage(u: dict) -> Usage:
+    return Usage(as_int(u.get("input_tokens")) + as_int(u.get("cache_creation_input_tokens")),
+                 as_int(u.get("cache_read_input_tokens")),
+                 as_int(u.get("output_tokens")))
+
+
+class ClaudeAdapter(Adapter):
+    name = "claude"
+    live_usage = True
+    cumulative = False
+
+    def command(self, bin: str, spec: JobSpec) -> "list[str]":
+        cmd = [bin, "-p", dash_safe(spec.prompt), "--output-format", "stream-json",
+               "--verbose", "--effort", spec.tier, "--permission-mode",
+               "plan" if spec.read_only else "auto"]
+        if spec.model:
+            cmd += ["--model", spec.model]
+        if spec.session_id:
+            cmd += ["--resume", spec.session_id]
+        if spec.schema is not None:
+            cmd += ["--json-schema", json.dumps(spec.schema)]
+        return cmd
+
+    def handle(self, state: ParseState, event: dict) -> None:
+        kind = event.get("type")
+        if isinstance(event.get("session_id"), str) and kind in ("system", "result"):
+            state.session_id = event["session_id"]
+        if kind == "assistant":
+            message = event.get("message")
+            if not isinstance(message, dict):
+                return
+            for block in message.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    state.text = str(block.get("text", ""))
+            if isinstance(message.get("usage"), dict):
+                seen = state.scratch.setdefault("messages", {})
+                seen[message.get("id")] = _usage(message["usage"])
+                state.usage = sum(seen.values(), Usage())
+        elif kind == "result":
+            state.finished = True
+            if isinstance(event.get("usage"), dict):
+                state.usage = _usage(event["usage"])
+            if isinstance(event.get("result"), str):
+                state.text = event["result"]
+            if isinstance(event.get("structured_output"), dict):
+                state.structured = event["structured_output"]
+            if event.get("is_error"):
+                state.error = state.text or str(event.get("subtype") or "claude reported an error")

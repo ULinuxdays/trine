@@ -1,0 +1,60 @@
+import json
+from dataclasses import dataclass, field
+
+from triolib.usage import Usage
+
+
+@dataclass
+class JobSpec:
+    prompt: str
+    tier: str
+    read_only: bool
+    session_id: "str | None" = None
+    schema: "dict | None" = None
+    schema_file: "str | None" = None
+    model: "str | None" = None
+
+
+@dataclass
+class ParseState:
+    session_id: "str | None" = None
+    text: str = ""
+    structured: "dict | None" = None
+    usage: Usage = Usage()
+    finished: bool = False
+    error: "str | None" = None
+    scratch: dict = field(default_factory=dict, repr=False)  # adapter-private
+
+
+class Adapter:
+    name: str
+    live_usage: bool
+    cumulative: bool = False
+
+    def command(self, bin: str, spec: JobSpec) -> "list[str]":
+        raise NotImplementedError
+
+    def feed(self, state: ParseState, line: str) -> None:
+        event = parse_line(line)
+        if event is not None:
+            self.handle(state, event)
+
+    def handle(self, state: ParseState, event: dict) -> None:
+        raise NotImplementedError
+
+
+def parse_line(line: str) -> "dict | None":
+    """The JSON object on this line, or None for anything else."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def dash_safe(prompt: str) -> str:
+    return "\n" + prompt if prompt.startswith("-") else prompt
+
+
+def as_int(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0

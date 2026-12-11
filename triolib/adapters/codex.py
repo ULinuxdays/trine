@@ -1,0 +1,51 @@
+import json
+
+from triolib.usage import Usage
+from .base import Adapter, JobSpec, ParseState, as_int, dash_safe
+
+
+class CodexAdapter(Adapter):
+    name = "codex"
+    live_usage = False
+    cumulative = True
+
+    def command(self, bin: str, spec: JobSpec) -> "list[str]":
+        mode = "read-only" if spec.read_only else "workspace-write"
+        tail = ["-c", 'approval_policy="never"', "-c", f"model_reasoning_effort={spec.tier}"]
+        if spec.session_id:
+            cmd = [bin, "exec", "resume", spec.session_id, "--json", "--skip-git-repo-check",
+                   "-c", f'sandbox_mode="{mode}"'] + tail
+        else:
+            cmd = [bin, "exec", "--json", "--skip-git-repo-check", "-s", mode] + tail
+        if spec.model:
+            cmd += ["-m", spec.model]
+        if spec.schema_file:
+            cmd += ["--output-schema", spec.schema_file]
+        return cmd + [dash_safe(spec.prompt)]
+
+    def handle(self, state: ParseState, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "thread.started" and isinstance(event.get("thread_id"), str):
+            state.session_id = event["thread_id"]
+        elif kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                state.text = str(item.get("text", ""))
+                try:
+                    parsed = json.loads(state.text)
+                except ValueError:
+                    parsed = None
+                state.structured = parsed if isinstance(parsed, dict) else None
+        elif kind == "turn.completed":
+            state.finished = True
+            u = event.get("usage")
+            if isinstance(u, dict):
+                cached = as_int(u.get("cached_input_tokens"))
+                state.usage = Usage(max(0, as_int(u.get("input_tokens")) - cached),
+                                    cached, as_int(u.get("output_tokens")))
+        elif kind == "turn.failed":
+            err = event.get("error")
+            state.error = str(err.get("message")) if isinstance(err, dict) and err.get("message") \
+                else "codex turn failed"
+        elif kind == "error":
+            state.error = str(event.get("message") or "codex reported an error")
