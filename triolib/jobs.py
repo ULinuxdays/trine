@@ -11,7 +11,8 @@ from .runner import spawn_runner
 from .store import ACTIVE, TERMINAL, Store
 from .usage import Usage
 
-MAX_PROMPT_BYTES = 100_000
+MAX_PROMPT_BYTES = 100_000   # the task text
+MAX_BRIEF_BYTES = 120_000    # the prompt built from it: one argument must stay under 128 KiB
 BOARD_LINES = 20
 ROLES = ("manager", "checker", "worker")
 FOLLOW_UP = "Follow-up from the agent that briefed you:\n"
@@ -20,6 +21,10 @@ _STATUS_HIDDEN = ("prompt", "result", "structured", "schema", "session_total")
 
 class TrioError(Exception):
     pass
+
+
+class BudgetReserved(TrioError):
+    """Nothing is left to hand out: the rest of the ceiling is reserved by active jobs."""
 
 
 class Jobs:
@@ -135,8 +140,13 @@ class Jobs:
             if check:
                 check()
             run, cap = self._admit(run_id, text)
-            job = self.store.create_job(run_id=run_id, cap=cap, status="queued",
-                                        **fields(run, cap))
+            built = fields(run, cap)
+            size = len(built["prompt"].encode("utf-8"))
+            if size > MAX_BRIEF_BYTES:
+                raise TrioError(f"the brief for this job would be {size} bytes "
+                                f"(limit {MAX_BRIEF_BYTES}); shorten the task or put the "
+                                "details in a file")
+            job = self.store.create_job(run_id=run_id, cap=cap, status="queued", **built)
         try:
             pid = self.spawn(job["id"])
         except OSError as e:
@@ -164,9 +174,16 @@ class Jobs:
         if active >= run["parallel"]:
             raise TrioError(f"run {run_id} already has {active} jobs running "
                             f"(limit {run['parallel']}); wait for one to finish")
-        cap = max(1, min(int(ceiling * self.config["job_share"]), ceiling - used)) \
-            if ceiling else 0
-        return run, cap
+        if not ceiling:
+            return run, 0
+        # A job still queued or running may yet spend up to its cap: that part is not free.
+        reserved = sum(max(self.counted(j), j["cap"] or 0) if j["status"] in ACTIVE
+                       else self.counted(j) for j in jobs)
+        left = ceiling - reserved
+        if left <= 0:
+            raise BudgetReserved(f"run {run_id} has no budget left to hand out: the rest of its "
+                                 "ceiling is reserved by jobs still running; wait for one to finish")
+        return run, max(1, min(int(ceiling * self.config["job_share"]), left))
 
     def wait(self, job_ids: list, timeout: "float | None" = None) -> list:
         for job_id in job_ids:

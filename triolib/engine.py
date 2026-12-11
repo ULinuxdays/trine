@@ -1,6 +1,6 @@
 """Step engine for `trio run`: steps through a flow when no agent is in charge."""
 from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens
-from .jobs import TrioError
+from .jobs import BudgetReserved, TrioError
 from .runner import answer_without_notes
 
 EMBED_BUDGET = 60000   # bytes of answers embedded in one prompt
@@ -106,7 +106,16 @@ class _Engine:
             started = []
             try:
                 for s in starters[i:i + size]:
-                    started.append(s())
+                    try:
+                        started.append(s())
+                    except BudgetReserved:
+                        if not started:
+                            raise
+                        # The rest of the ceiling is held by this group's jobs: let them
+                        # finish, then try once more.
+                        done += self.settle(started, allow_cap)
+                        started = []
+                        started.append(s())
             except TrioError:
                 if started:     # do not leave the earlier jobs running unwaited
                     try:

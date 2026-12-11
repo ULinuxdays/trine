@@ -295,7 +295,8 @@ class _Job:
                       session_id=self.state.session_id or self.job["session_id"],
                       finished=time.time())
         if self.adapter.cumulative and ran:
-            fields["session_total"] = self.total()
+            # A turn that reported nothing leaves the session's total where it was.
+            fields["session_total"] = self.total() if self.total() != Usage() else self.base
         notes = notes_from(text)
         if notes:
             self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes)

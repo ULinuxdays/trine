@@ -214,6 +214,20 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(call["argv"][:3], ["exec", "resume", "01a265b3"])
         self.assertIn(str(paths.schema_path(child)), call["argv"])
 
+    def test_codex_turn_without_usage_carries_the_session_total_forward(self):
+        before = Usage(2162, 24576, 67)
+        parent = self.job(tool="codex", status="done", session_id="01a265b3",
+                          session_total=before)
+        broken = self.job(tool="codex", parent=parent, session_id="01a265b3")
+        (self.tmp / "empty").write_text("")
+        os.environ.update(FAKE_FIXTURE=str(self.tmp / "empty"), FAKE_EXIT="1")
+        self.assertEqual(run_job(broken), "failed")   # no turn.completed: nothing reported
+        self.assertEqual(self.get(broken)["session_total"], before)
+        child = self.job(tool="codex", parent=broken, session_id="01a265b3")
+        os.environ.update(FAKE_FIXTURE=str(FIXTURES / "codex-resume-schema.jsonl"), FAKE_EXIT="0")
+        self.assertEqual(run_job(child), "done")
+        self.assertEqual(self.get(child)["usage"], Usage(14440, 0, 16))
+
     def test_stopped_over_cap(self):
         os.environ["FAKE_FIXTURE"] = str(FIXTURES / "claude-write.jsonl")
         os.environ["FAKE_DELAY"] = "0.2"

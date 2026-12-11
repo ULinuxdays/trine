@@ -6,7 +6,11 @@ from triolib.config import load_config
 from triolib.team import run_fields
 from triolib.engine import (PLAN_SCHEMA, REVIEW_SCHEMA, VERDICT_SCHEMA, cut, cut_bytes,
                             run_mode)
-from triolib.jobs import TrioError
+from triolib.jobs import BudgetReserved, TrioError
+
+
+RESERVED = ("run r1 has no budget left to hand out: the rest of its ceiling is reserved by jobs "
+            "still running; wait for one to finish")
 
 
 def job(text="", status="done", structured=None, error=None, tokens=0):
@@ -17,8 +21,10 @@ def job(text="", status="done", structured=None, error=None, tokens=0):
 class FakeJobs:
     """Records every call; hands out scripted jobs in order."""
 
-    def __init__(self, scripted, raises_at=None):
+    def __init__(self, scripted, raises_at=None, reserved_at=()):
         self.script = list(scripted)
+        self.attempts = 0
+        self.reserved_at = set(reserved_at)   # attempts refused because the budget is reserved
         self.calls = []
         self.waits = []
         self.by_id = {}
@@ -28,6 +34,9 @@ class FakeJobs:
         self.raises_at = raises_at
 
     def _next(self, tool, role, session=None):
+        self.attempts += 1
+        if self.attempts in self.reserved_at:
+            raise BudgetReserved(RESERVED)
         self.n += 1
         if self.raises_at == self.n:
             raise TrioError("run r1 is at its ceiling (10 of 10 tokens used)")
@@ -67,7 +76,7 @@ def make_run(flow, parallel=3, rounds=1, workers=("codex", "antigravity")):
 
 
 def go(flow, script, **kw):
-    fake = FakeJobs(script, kw.pop("raises_at", None))
+    fake = FakeJobs(script, kw.pop("raises_at", None), kw.pop("reserved_at", ()))
     lines = []
     result = run_mode(fake, make_run(flow, **kw), "the task", out=lines.append)
     return fake, result, lines
@@ -429,6 +438,24 @@ class PartialGroupTests(unittest.TestCase):
         self.assertIn("j1 done · 5", lines)
         self.assertEqual((r["status"], r["reason"]),
                          ("stopped", "run r1 is at its ceiling (10 of 10 tokens used)"))
+
+
+class ReservedBudgetTests(unittest.TestCase):
+    def test_refused_start_waits_for_the_group_then_tries_again(self):
+        fake, r, lines = go("council", [job("A", tokens=5)] * 7, reserved_at={2})
+        self.assertEqual(fake.waits[:2], [["j1"], ["j2", "j3"]])
+        self.assertEqual([c["tool"] for c in fake.calls[:4]],
+                         ["claude", "codex", "codex", "antigravity"])
+        self.assertEqual(r["status"], "done")
+
+    def test_second_refusal_stops_the_flow(self):
+        fake, r, _ = go("council", [job("A")] * 7, reserved_at={2, 3})
+        self.assertEqual(fake.waits, [["j1"]])
+        self.assertEqual((r["status"], r["reason"]), ("stopped", RESERVED))
+
+    def test_refusal_of_a_groups_first_start_stops_the_flow(self):
+        fake, r, _ = go("pair", [job("a")], reserved_at={1})
+        self.assertEqual((fake.waits, r["status"], r["reason"]), ([], "stopped", RESERVED))
 
 
 class FailureTests(unittest.TestCase):

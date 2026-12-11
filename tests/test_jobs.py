@@ -6,11 +6,13 @@ from helpers import TrioTestCase
 from lookalike import LookAlikes
 from triolib.adapters import get_adapter
 from triolib.config import load_config
-from triolib.jobs import MAX_PROMPT_BYTES, Jobs, TrioError, usage_line
+from triolib.jobs import MAX_PROMPT_BYTES, BudgetReserved, Jobs, TrioError, usage_line
 from triolib.store import Store
 from triolib.usage import Usage
 
 WORKER_REFUSAL = "this agent is a trio worker (depth 1); workers cannot start jobs or teams"
+RESERVED = ("run r1 has no budget left to hand out: the rest of its ceiling is reserved by jobs "
+            "still running; wait for one to finish")
 
 
 class JobsTestCase(TrioTestCase):
@@ -191,6 +193,66 @@ class StartTests(JobsTestCase):
         self.store.update_job("j1", usage=Usage(300000, 0, 0))
         with self.assertRaisesRegex(TrioError, "at its ceiling"):
             self.jobs.start("r1", "codex", "c")
+
+
+class ReservationTests(JobsTestCase):
+    """What running jobs may still spend is not handed out again."""
+
+    def test_running_jobs_reserve_their_caps(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "earlier")
+        self.finish("j1", usage=Usage(150000, 0, 50000))   # 200k used
+        first = self.jobs.start("r1", "codex", "a")
+        self.assertEqual(first["cap"], 100000)
+        with self.assertRaises(BudgetReserved) as e:
+            self.jobs.start("r1", "claude", "b")
+        self.assertIsInstance(e.exception, TrioError)
+        self.assertEqual(str(e.exception), RESERVED)
+        self.assertEqual(len(self.store.list_jobs("r1")), 2)
+        self.finish(first["id"], usage=Usage(8000, 0, 2000))   # it ended having used 10k
+        self.assertEqual(self.jobs.start("r1", "claude", "b")["cap"], 90000)
+
+    def test_a_running_job_over_its_cap_counts_what_it_used(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", status="running", usage=Usage(250000, 0, 0))
+        self.assertEqual(self.jobs.start("r1", "codex", "b")["cap"], 50000)
+
+    def test_three_starts_share_the_default_ceiling(self):
+        self.jobs.start_run("lead")
+        self.store.update_run("r1", parallel=3)
+        caps = [self.jobs.start("r1", "codex", t)["cap"] for t in ("a", "b", "c")]
+        self.assertEqual(caps, [102000, 102000, 96000])
+
+    def test_reply_is_checked_the_same_way(self):
+        self.jobs.start_run("lead", cap=200000)
+        self.jobs.start("r1", "codex", "a")
+        self.finish("j1", session_id="s1", usage=Usage(100000, 0, 0))
+        self.assertEqual(self.jobs.start("r1", "claude", "b")["cap"], 68000)
+        self.store.update_job("j2", cap=100000)   # as if it held all that is left
+        with self.assertRaises(BudgetReserved):
+            self.jobs.reply("j1", "more")
+
+    def test_no_ceiling_is_unchanged(self):
+        self.jobs.start_run("lead", spend="max")
+        self.assertEqual([self.jobs.start("r1", "codex", t)["cap"] for t in "ab"], [0, 0])
+
+
+class BriefSizeTests(JobsTestCase):
+    def test_the_built_brief_is_limited(self):
+        self.jobs.start_run("lead")
+        for i in range(20):
+            self.store.post("r1", "codex:j9", "n" * 2000)
+        task = "x" * (MAX_PROMPT_BYTES - 1000)
+        with self.assertRaises(TrioError) as e:
+            self.jobs.start("r1", "codex", task)
+        self.assertRegex(str(e.exception),
+                         r"^the brief for this job would be \d+ bytes \(limit 120000\); "
+                         r"shorten the task or put the details in a file$")
+        self.assertGreater(int(str(e.exception).split()[7]), 120000)
+        self.assertEqual(self.store.list_jobs("r1"), [])
+        self.assertEqual(self.spawn.calls, [])
+        self.jobs.start("r1", "codex", task, board=False)
 
 
 class WeightedCountTests(JobsTestCase):
