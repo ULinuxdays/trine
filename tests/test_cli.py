@@ -25,7 +25,7 @@ from triolib.store import Store
 REPO = Path(__file__).resolve().parent.parent
 TRIO = REPO / "trio"
 TIMEOUT = 60
-CHECK_REPLY = {"match": "check", "structured": {"ok": True, "issues": []},
+CHECK_REPLY = {"match": "Check this work", "structured": {"ok": True, "issues": []},
                "text": '{"ok": true, "issues": []}'}
 DOER_REPLY = {"match": "write hello", "text": "hello written to hello.txt"}
 WORKER_CHANGE_REFUSAL = ("this agent is a trio worker (depth 1); "
