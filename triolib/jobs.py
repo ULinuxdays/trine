@@ -55,6 +55,11 @@ class Jobs:
                 self.cancel(job["id"])
         return self.store.get_run(run_id)
 
+    def finish_run(self, run_id) -> dict:
+        self._get_run(run_id)
+        self.store.update_run(run_id, status="done")
+        return self.store.get_run(run_id)
+
     def set_cap(self, run_id, tokens: int) -> dict:
         run = self._get_run(run_id)
         tokens = parse_tokens(tokens)

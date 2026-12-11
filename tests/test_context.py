@@ -115,3 +115,28 @@ class WorkerContextTests(TrioTestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout),
                          {"depth": 1, "run": "r2", "job": "j1", "caller": None})
+
+    def depth_under_runner(self, trio_depth: str) -> int:
+        """worker_context()["depth"] in a child of a runner-like process, with TRIO_DEPTH set."""
+        inner = ("from triolib.context import worker_context; "
+                 "print(worker_context()['depth'])")
+        outer = ("import subprocess, sys; "
+                 f"sys.exit(subprocess.run([sys.executable, '-c', {inner!r}]).returncode)")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TRIO_")}
+        env.update(TRIO_HOME=os.environ["TRIO_HOME"], PYTHONPATH=str(REPO),
+                   TRIO_DEPTH=trio_depth, TRIO_JOB="j1", TRIO_RUN="r1")
+        out = subprocess.run([sys.executable, "-c", outer, "triolib.runner", "j1"],
+                             env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return int(out.stdout)
+
+    def test_environment_cannot_lower_depth_below_runner_ancestors(self):
+        self.assertEqual(self.depth_under_runner("0"), 1)
+        self.assertEqual(self.depth_under_runner("-3"), 1)
+        self.assertEqual(self.depth_under_runner("junk"), 1)
+
+    def test_environment_may_raise_depth(self):
+        self.assertEqual(self.depth_under_runner("2"), 2)
+
+    def test_negative_depth_at_top_level_is_zero(self):
+        self.assertEqual(worker_context({"TRIO_DEPTH": "-1"})["depth"], 0)

@@ -73,20 +73,15 @@ def _run_of(job_id: str) -> "str | None":
 
 
 def worker_context(environ=os.environ) -> dict:
-    ancestors = None
-
-    def nearest():
-        nonlocal ancestors
-        if ancestors is None:
-            ancestors = runner_ancestors()
-        return ancestors
-
+    ancestors = runner_ancestors()
     try:
-        depth = int(environ["TRIO_DEPTH"])
+        claimed = int(environ["TRIO_DEPTH"])
     except (KeyError, ValueError):
-        depth = len(nearest())
+        claimed = 0
+    # The environment can only raise the depth: a worker's shell cannot reset it.
+    depth = max(claimed, len(ancestors))
 
-    job = environ.get("TRIO_JOB") or (nearest()[0] if nearest() else None)
+    job = environ.get("TRIO_JOB") or (ancestors[0] if ancestors else None)
     run = environ.get("TRIO_RUN") or (_run_of(job) if job else None)
 
     caller = None

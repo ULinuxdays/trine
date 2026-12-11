@@ -33,6 +33,14 @@ class JobsTestCase(TrioTestCase):
 
 
 class StartTests(JobsTestCase):
+    def test_finish_run(self):
+        self.jobs.start_run("pair")
+        run = self.jobs.finish_run("r1")
+        self.assertEqual((run["id"], run["status"]), ("r1", "done"))
+        self.assertEqual(self.store.get_run("r1")["status"], "done")
+        with self.assertRaisesRegex(TrioError, "no such run r9"):
+            self.jobs.finish_run("r9")
+
     def test_start_run(self):
         run = self.jobs.start_run("lead", cwd=str(self.tmp))
         self.assertEqual((run["id"], run["status"]), ("r1", "active"))
