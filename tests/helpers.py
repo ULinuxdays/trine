@@ -34,11 +34,14 @@ class TrioTestCase(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def write_config(self, extra_toml: str = "") -> None:
-        # Top-level keys must precede tables, so poll_seconds goes first.
+    def write_config(self, extra_toml: str = "", top_toml: str = "") -> None:
+        # Top-level keys must precede tables: top_toml and poll_seconds go first.
+        top = top_toml.rstrip("\n") + "\n" if top_toml else ""
+        if "poll_seconds" not in top:
+            top += "poll_seconds = 0.05\n"
         text = (
-            "poll_seconds = 0.05\n"
-            f'[tools.claude]\nbin = "{FAKES / "claude"}"\n'
+            top
+            + f'[tools.claude]\nbin = "{FAKES / "claude"}"\n'
             f'[tools.codex]\nbin = "{FAKES / "codex"}"\n'
             f'[tools.antigravity]\nbin = "{FAKES / "agy"}"\n'
             + extra_toml

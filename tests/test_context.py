@@ -1,0 +1,117 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from helpers import TrioTestCase
+from lookalike import LookAlikes
+from triolib import context
+from triolib.context import is_runner, runner_ancestors, worker_context
+from triolib.store import Store
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def fake_proc(parents: dict, cmdlines: dict):
+    def read_ppid(pid):
+        if pid not in parents:
+            raise OSError("gone")
+        return parents[pid]
+
+    def read_cmdline(pid):
+        if pid not in cmdlines:
+            raise OSError("gone")
+        return cmdlines[pid]
+
+    return read_ppid, read_cmdline
+
+
+class RunnerAncestorsTests(TrioTestCase):
+    def test_finds_runner_in_chain(self):
+        rp, rc = fake_proc({10: 20, 20: 30, 30: 1},
+                           {10: ["bash"], 20: ["python3", "-m", "triolib.runner", "j7"],
+                            30: ["sshd"]})
+        self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), ["j7"])
+
+    def test_nearest_first(self):
+        rp, rc = fake_proc({10: 20, 20: 30, 30: 1},
+                           {20: ["python3", "-m", "triolib.runner", "j7"],
+                            30: ["python3", "-m", "triolib.runner", "j2"]})
+        self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), ["j7", "j2"])
+
+    def test_none(self):
+        rp, rc = fake_proc({10: 20, 20: 30, 30: 1},
+                           {20: ["bash"], 30: ["sshd"]})
+        self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), [])
+
+    def test_stops_on_read_error(self):
+        rp, rc = fake_proc({10: 20}, {})   # pid 20 cannot be read at all
+        self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), [])
+
+    def test_stops_on_cycle(self):
+        rp, rc = fake_proc({10: 20, 20: 30, 30: 20},
+                           {20: ["python3", "-m", "triolib.runner", "j1"], 30: ["x"]})
+        self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), ["j1"])
+
+    def test_default_readers_on_this_process(self):
+        self.assertEqual(context.read_ppid(os.getpid()), os.getppid())
+        proc = LookAlikes(self).start(["a b", "triolib.runner", "j1"])
+        self.assertEqual(context.read_cmdline(proc.pid)[-3:], ["a b", "triolib.runner", "j1"])
+        self.assertEqual(runner_ancestors(), [])
+
+    def test_ppid_parsing_copes_with_odd_names(self):
+        self.assertEqual(context.ppid_from_stat("123 (a) b (c)) S 77 1 1 0"), 77)
+        self.assertEqual(context.ppid_from_stat("5 (my prog) R 9 0"), 9)
+
+
+class IsRunnerTests(TrioTestCase):
+    def test_identity(self):
+        look = LookAlikes(self)
+        pid = look("j4")
+        self.assertTrue(is_runner(pid, "j4"))
+        self.assertFalse(is_runner(pid, "j5"))
+        other = look.start(["something", "j4"]).pid
+        self.assertFalse(is_runner(other, "j4"))
+        self.assertFalse(is_runner(os.getpid(), "j4"))
+        self.assertFalse(is_runner(999999999, "j4"))
+        self.assertFalse(is_runner(None, "j4"))
+
+    def test_dead_lookalike_is_not_a_runner(self):
+        look = LookAlikes(self)
+        pid = look("j4")
+        look.kill_all()
+        self.assertFalse(is_runner(pid, "j4"))
+
+
+class WorkerContextTests(TrioTestCase):
+    def test_from_environment(self):
+        env = {"TRIO_DEPTH": "1", "TRIO_RUN": "r1", "TRIO_JOB": "j2", "TRIO_CALLER": "agy"}
+        self.assertEqual(worker_context(env),
+                         {"depth": 1, "run": "r1", "job": "j2", "caller": "antigravity"})
+
+    def test_top_level(self):
+        self.assertEqual(worker_context({}),
+                         {"depth": 0, "run": None, "job": None, "caller": None})
+
+    def test_bad_depth_and_unknown_caller(self):
+        self.assertEqual(worker_context({"TRIO_DEPTH": "lots", "TRIO_CALLER": "gpt"}),
+                         {"depth": 0, "run": None, "job": None, "caller": None})
+
+    def test_falls_back_to_runner_ancestor(self):
+        store = Store()
+        store.create_run(cwd="/x", task="t")
+        store.create_run(cwd="/x", task="t")
+        store.create_job(run_id="r2", tool="codex", role="worker")
+        store.close()
+        inner = ("import json; from triolib.context import worker_context; "
+                 "print(json.dumps(worker_context()))")
+        outer = ("import subprocess, sys; "
+                 f"sys.exit(subprocess.run([sys.executable, '-c', {inner!r}]).returncode)")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TRIO_")}
+        env.update(TRIO_HOME=os.environ["TRIO_HOME"], PYTHONPATH=str(REPO))
+        out = subprocess.run([sys.executable, "-c", outer, "triolib.runner", "j1"],
+                             env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout),
+                         {"depth": 1, "run": "r2", "job": "j1", "caller": None})
