@@ -1,0 +1,133 @@
+from helpers import TrioTestCase
+from triolib.config import ConfigError, load_config
+from triolib.team import RECIPES, brief, cast, role_sheet, run_fields
+
+RUN = {"id": "r3", "mode": "lead", "flow": "lead", "spend": "low", "manager": "claude",
+       "workers": ["codex", "antigravity"], "manager_tier": "medium", "worker_tier": "low",
+       "subagents": 0, "review_rounds": 1, "parallel": 2, "ceiling": 300000}
+
+
+class CastTests(TrioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_config()
+        self.cfg = load_config()
+
+    def test_caller_manages(self):
+        self.assertEqual(cast(self.cfg, "lead", caller="codex"),
+                         {"flow": "lead", "manager": "codex",
+                          "workers": ["claude", "antigravity"]})
+
+    def test_default_manager(self):
+        got = cast(self.cfg, "lead")
+        self.assertEqual((got["manager"], got["workers"]), ("claude", ["codex", "antigravity"]))
+
+    def test_explicit_and_padding(self):
+        got = cast(self.cfg, "lead", caller="claude", manager="antigravity", workers=["codex"])
+        self.assertEqual((got["manager"], got["workers"]), ("antigravity", ["codex", "codex"]))
+
+    def test_aliases(self):
+        got = cast(self.cfg, "pair", caller="agy")
+        self.assertEqual(got["manager"], "antigravity")
+
+    def test_custom_mode_honoured(self):
+        self.write_config('[modes.mine]\nflow = "lead"\nmanager = "codex"\n'
+                          'workers = ["antigravity", "antigravity"]\nmanager_tier = "high"\n')
+        cfg = load_config()
+        self.assertEqual(cast(cfg, "mine", caller="claude"),
+                         {"flow": "lead", "manager": "codex",
+                          "workers": ["antigravity", "antigravity"]})
+        self.assertEqual(run_fields(cfg, "mine", "low", caller="claude")["manager_tier"], "high")
+
+    def test_unknown_mode(self):
+        with self.assertRaises(ConfigError) as e:
+            cast(self.cfg, "nope")
+        self.assertIn("available: council, lead, pair, relay", str(e.exception))
+
+
+class RunFieldsTests(TrioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_config()
+        self.cfg = load_config()
+
+    def test_low_lead(self):
+        f = run_fields(self.cfg, "lead", "low")
+        self.assertEqual(
+            {k: f[k] for k in ("flow", "manager_tier", "worker_tier", "subagents",
+                               "review_rounds", "parallel", "ceiling")},
+            {"flow": "lead", "manager_tier": "medium", "worker_tier": "low", "subagents": 0,
+             "review_rounds": 1, "parallel": 2, "ceiling": 300000})
+        self.assertEqual((f["mode"], f["spend"], f["manager"], f["workers"]),
+                         ("lead", "low", "claude", ["codex", "antigravity"]))
+        self.assertNotIn("cwd", f)
+        self.assertNotIn("task", f)
+
+    def test_cap(self):
+        self.assertEqual(run_fields(self.cfg, "lead", "low", cap=5000)["ceiling"], 5000)
+        self.assertEqual(run_fields(self.cfg, "lead", "low", cap="2M")["ceiling"], 2000000)
+        self.assertEqual(run_fields(self.cfg, "lead", "low", cap=0)["ceiling"], 0)
+
+    def test_bad_mode_and_spend(self):
+        with self.assertRaisesRegex(ConfigError, "available: council, lead, pair, relay"):
+            run_fields(self.cfg, "nope", "low")
+        with self.assertRaisesRegex(ConfigError, "tiny"):
+            run_fields(self.cfg, "lead", "tiny")
+        with self.assertRaises(ConfigError):
+            run_fields(self.cfg, "lead", "low", cap=-5)
+
+
+class BriefTests(TrioTestCase):
+    BOARD = [{"sender": "codex:j1", "body": "used src/a.py"},
+             {"sender": "user", "body": "keep it small"}]
+
+    def test_lines_in_order(self):
+        text = brief(RUN, "worker", "Fix the bug\nin a.py", 102000, self.BOARD, read_only=True)
+        parts = ["You are working as a worker on trio run r3, briefed by another AI agent.",
+                 "Fix the bug\nin a.py",
+                 "Budget: about 102k tokens for this job.",
+                 "Do not use subagents.",
+                 "This is a read-only job: do not change any files. "
+                 "Give your answer in your final message.",
+                 "Do not start trio teams or delegate through trio yourself.",
+                 "Board so far:",
+                 "[codex:j1] used src/a.py",
+                 "[user] keep it small",
+                 'End your final message with a section headed "NOTES FOR TEAMMATES:" '
+                 "holding anything the others need."]
+        at = [text.index(p) for p in parts]
+        self.assertEqual(at, sorted(at))
+
+    def test_no_cap_empty_board_not_read_only(self):
+        text = brief(RUN, "checker", "t", 0, [])
+        self.assertIn("Budget: no fixed limit.", text)
+        self.assertIn("Board so far:\n(empty)", text)
+        self.assertNotIn("read-only", text)
+
+    def test_subagent_wordings(self):
+        def words(n):
+            return brief(dict(RUN, subagents=n), "worker", "t", 0, [])
+        self.assertIn("Use your own subagents as you see fit.", words(-1))
+        self.assertIn("Do not use subagents.", words(0))
+        self.assertIn("You may use up to 2 of your own subagents.", words(2))
+
+
+class RoleSheetTests(TrioTestCase):
+    def test_contents(self):
+        sheet = role_sheet(RUN)
+        for want in ("r3", "codex", "antigravity", "low", "300k",
+                     RECIPES["lead"].splitlines()[0]):
+            self.assertIn(want, sheet)
+        self.assertTrue(sheet.rstrip().endswith(RECIPES["lead"].rstrip()))
+
+    def test_no_ceiling(self):
+        self.assertIn("no ceiling", role_sheet(dict(RUN, ceiling=0)))
+
+    def test_recipes(self):
+        self.assertEqual(set(RECIPES), {"lead", "council", "relay", "pair"})
+        for flow, text in RECIPES.items():
+            lines = text.strip().splitlines()
+            self.assertTrue(lines[0].startswith("1. "), flow)
+            self.assertTrue(lines[-1].endswith("call `status` and report its usage line."), flow)
+            self.assertIn("`delegate`", text, flow)
+            self.assertIn("`wait`", text, flow)

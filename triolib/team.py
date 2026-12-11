@@ -1,0 +1,111 @@
+"""Team settings: who manages, who works, at what tiers; the role sheet and worker briefs."""
+from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens, parse_tokens
+from .runner import NOTES_MARKER
+
+RECIPES = {
+    "lead": """\
+1. You are the manager: plan the work and hand it out; do not do it yourself.
+2. Split the task into parts that touch different files; for each part call `delegate` with the run id, a worker tool and the part.
+3. Call `wait` with the job ids until every job has finished; read the answers and `board_read`.
+4. Review the work: `reply` to a job to send it back with fixes, or `delegate` a new part; at most the review rounds above.
+5. When finished, call `status` and report its usage line.""",
+    "council": """\
+1. Call `delegate` with the same question for the manager tool and each worker, as read-only jobs.
+2. Call `wait` with the three job ids until all have answered.
+3. `reply` to each job with the other two answers and ask it to revise or keep its answer; `wait` again.
+4. Merge the three final answers into one, or `delegate` a read-only merge job to the manager tool and `wait`.
+5. When finished, call `status` and report its usage line.""",
+    "relay": """\
+1. Call `delegate` for a read-only plan from the manager tool ("write a plan; do not edit"), then `wait`.
+2. Call `delegate` with the task and the plan for the first worker, then `wait`.
+3. Call `delegate` with role `checker` for the second worker, giving it the task and the builder's answer, then `wait`.
+4. If the checker finds issues, `reply` to the builder with them, then `reply` to the checker to check again; at most the review rounds above.
+5. When finished, call `status` and report its usage line.""",
+    "pair": """\
+1. Call `delegate` with the task for the manager tool, then `wait`.
+2. Call `delegate` with role `checker` for the first worker, giving it the task and the answer, then `wait`.
+3. If the checker finds issues, `reply` to the doer with them, then `reply` to the checker to check again; at most the review rounds above.
+4. When finished, call `status` and report its usage line.""",
+}
+
+
+def _mode(config: dict, mode: str) -> dict:
+    modes = config["modes"]
+    if mode not in modes:
+        raise ConfigError(f"unknown mode '{mode}'; available: {', '.join(sorted(modes))}")
+    return modes[mode]
+
+
+def cast(config, mode, caller=None, manager=None, workers=None) -> dict:
+    m = _mode(config, mode)
+    manager = canonical_tool(manager or m.get("manager") or caller or config["default_manager"])
+    workers = [canonical_tool(w) for w in (workers or m.get("workers") or [])]
+    if not workers:
+        workers = [t for t in TOOLS if t != manager]
+    if len(workers) == 1:
+        workers = workers * 2
+    return {"flow": m["flow"], "manager": manager, "workers": workers}
+
+
+def run_fields(config, mode, spend, caller=None, manager=None, workers=None, cap=None) -> dict:
+    team = cast(config, mode, caller, manager, workers)
+    levels = config["spend"]
+    if spend not in levels:
+        raise ConfigError(f"unknown spend level '{spend}'; available: {', '.join(levels)}")
+    level, m = levels[spend], config["modes"][mode]
+    ceiling = level["ceiling"] if cap is None else parse_tokens(cap)
+    if ceiling < 0:
+        raise ConfigError(f"bad ceiling {cap!r}: use 0 (no ceiling) or more")
+    return {
+        "mode": mode, "flow": team["flow"], "spend": spend,
+        "manager": team["manager"], "workers": team["workers"],
+        "manager_tier": m.get("manager_tier", level["manager"]),
+        "worker_tier": m.get("worker_tier", level["worker"]),
+        "subagents": level["subagents"], "review_rounds": level["review_rounds"],
+        "parallel": level["parallel"], "ceiling": ceiling, "status": "active",
+    }
+
+
+def _subagent_line(n: int) -> str:
+    if n < 0:
+        return "Use your own subagents as you see fit."
+    if n == 0:
+        return "Do not use subagents."
+    return f"You may use up to {n} of your own subagents."
+
+
+def brief(run: dict, role: str, task: str, cap: int, board: list, read_only=False) -> str:
+    budget = f"Budget: about {fmt_tokens(cap)} tokens for this job." if cap \
+        else "Budget: no fixed limit."
+    rules = [budget, _subagent_line(run["subagents"])]
+    if read_only:
+        rules.append("This is a read-only job: do not change any files. "
+                     "Give your answer in your final message.")
+    rules.append("Do not start trio teams or delegate through trio yourself.")
+    lines = [f"[{m['sender']}] {m['body']}" for m in board] or ["(empty)"]
+    return "\n\n".join([
+        f"You are working as a {role} on trio run {run['id']}, briefed by another AI agent.",
+        task,
+        "\n".join(rules),
+        "Board so far:\n" + "\n".join(lines),
+        f'End your final message with a section headed "{NOTES_MARKER}" '
+        "holding anything the others need.",
+    ])
+
+
+def role_sheet(run: dict) -> str:
+    n = run["subagents"]
+    subagents = "any" if n < 0 else "none" if n == 0 else f"up to {n}"
+    ceiling = fmt_tokens(run["ceiling"]) if run["ceiling"] else "no ceiling"
+    return "\n".join([
+        f"trio run {run['id']}",
+        f"mode: {run['mode']} (flow {run['flow']}) · spend: {run['spend']} · ceiling: {ceiling}",
+        f"manager: {run['manager']} (tiers up to {run['manager_tier']})",
+        f"workers: {', '.join(run['workers'])} (tiers up to {run['worker_tier']})",
+        f"subagents per job: {subagents}",
+        f"review rounds: {run['review_rounds']}",
+        f"jobs at once: {run['parallel']}",
+        "",
+        "What to do:",
+        RECIPES[run["flow"]],
+    ])
