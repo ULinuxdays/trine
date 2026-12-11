@@ -113,7 +113,7 @@ Then tell the user what was done, with the usage line.
 ## If you were briefed by trio
 
 If your prompt says you are working on a trio run, you are a worker or checker:
-- Do the task you were given, within the files it names. Do not start teams: no
-  `team_start`, no `delegate`. You may use `board_post` and `board_read` to share facts.
-- End your final message with a section headed `NOTES FOR TEAMMATES:` holding anything the
-  others need, or "none".
+- Do the task you were given, within the files it names.
+- Do not call trio's tools or the trio command: they are not available to workers (no
+  `team_start`, no `delegate`, no board tools). Share facts only through the section
+  `NOTES FOR TEAMMATES:` that ends your final message; write "none" if there is nothing.

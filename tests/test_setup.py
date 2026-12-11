@@ -450,6 +450,13 @@ class SkillTests(SetupTestCase):
                         str(s["review_rounds"]), str(s["parallel"]), ceiling]
             self.assertEqual([c.strip("`") for c in rows[level]], expected)
 
+    def test_worker_section(self):
+        section = self.text.split("## If you were briefed by trio", 1)[1]
+        self.assertIn("not available to workers", section)
+        self.assertNotIn("You may use", section)
+        self.assertNotIn("board_post", section)
+        self.assertNotIn("board_read", section)
+
     def test_recipes_match_team(self):
         for flow, recipe in RECIPES.items():
             for step in recipe.splitlines():

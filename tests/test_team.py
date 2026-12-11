@@ -89,7 +89,8 @@ class BriefTests(TrioTestCase):
                  "Do not use subagents.",
                  "This is a read-only job: do not change any files. "
                  "Give your answer in your final message.",
-                 "Do not start trio teams or delegate through trio yourself.",
+                 "Do not call trio's tools or the trio command: they are not available "
+                 "to workers.",
                  "Board so far:",
                  "[codex:j1] used src/a.py",
                  "[user] keep it small",
@@ -97,6 +98,7 @@ class BriefTests(TrioTestCase):
                  "holding anything the others need."]
         at = [text.index(p) for p in parts]
         self.assertEqual(at, sorted(at))
+        self.assertNotIn("delegate through trio", text)
 
     def test_no_cap_empty_board_not_read_only(self):
         text = brief(RUN, "checker", "t", 0, [])

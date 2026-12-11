@@ -81,7 +81,8 @@ def brief(run: dict, role: str, task: str, cap: int, board: list, read_only=Fals
     if read_only:
         rules.append("This is a read-only job: do not change any files. "
                      "Give your answer in your final message.")
-    rules.append("Do not start trio teams or delegate through trio yourself.")
+    rules.append("Do not call trio's tools or the trio command: they are not available "
+                 "to workers.")
     lines = [f"[{m['sender']}] {m['body']}" for m in board] or ["(empty)"]
     return "\n\n".join([
         f"You are working as a {role} on trio run {run['id']}, briefed by another AI agent.",
