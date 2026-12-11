@@ -113,6 +113,36 @@ class PairTests(unittest.TestCase):
                                  "reason": "checker returned no verdict"})
 
 
+ROLE_NOTE = ("A separate checker reviews your work when you finish, so do not arrange the "
+             "checking yourself. Say what you did and how to check it.")
+
+
+class RolePromptTests(unittest.TestCase):
+    def test_pair_doer(self):
+        fake, _, _ = go("pair", [job("answer"), job("", structured=OK)])
+        self.assertEqual(fake.calls[0]["text"],
+                         f"Do this task. {ROLE_NOTE}\n\nThe task:\nthe task")
+
+    def test_relay_builder(self):
+        fake, _, _ = go("relay", [job("THE PLAN"), job("built"), job("", structured=OK)])
+        self.assertEqual(fake.calls[1]["text"], f"Carry out this plan. {ROLE_NOTE}\n\n"
+                                                "The task:\nthe task\n\nThe plan:\nTHE PLAN")
+
+    def test_relay_builder_plan_is_cut(self):
+        fake, _, _ = go("relay", [job("p" * 30000), job("built"), job("", structured=OK)])
+        self.assertTrue(fake.calls[1]["text"].endswith("p" * 20000 + " (truncated)"))
+
+    def test_longest_prompts_fit(self):
+        task = "t" * 30000
+        for flow, script in (("pair", [job("é" * 30000), job("", structured=OK)]),
+                             ("relay", [job("é" * 30000), job("é" * 30000),
+                                        job("", structured=OK)])):
+            fake = FakeJobs(script)
+            run_mode(fake, make_run(flow), task, out=lambda _: None)
+            for call in fake.calls:
+                self.assertLess(len(call["text"].encode("utf-8")), 100000, flow)
+
+
 class RelayTests(unittest.TestCase):
     def test_order_and_prompts(self):
         fake, r, _ = go("relay", [job("THE PLAN"), job("built"), job("", structured=OK)])

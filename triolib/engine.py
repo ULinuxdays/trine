@@ -6,6 +6,8 @@ from .runner import answer_without_notes
 EMBED_BUDGET = 60000   # bytes of answers embedded in one prompt
 PIECE_LIMIT = 20000    # bytes for one embedded answer
 TASK_LIMIT = 30000     # bytes of task text
+CHECKED = ("A separate checker reviews your work when you finish, so do not arrange the "
+           "checking yourself. Say what you did and how to check it.")
 
 PLAN_SCHEMA = {
     "type": "object",
@@ -131,7 +133,7 @@ class _Engine:
 
     def pair(self):
         m, w1 = self.run["manager"], self.run["workers"][0]
-        doer = self.one(lambda: self.start(m, self.task))
+        doer = self.one(lambda: self.start(m, f"Do this task. {CHECKED}\n\nThe task:\n{self.task}"))
         return self.review_loop(doer, w1, "Check this work against the task.\n\n"
                                 f"The task:\n{self.task}")
 
@@ -142,7 +144,8 @@ class _Engine:
             role="manager"))
         self.best = answer_without_notes(plan["result"] or "")
         builder = self.one(lambda: self.start(
-            w1, f"Carry out this plan.\n\nThe task:\n{self.task}\n\nThe plan:\n{cut(plan['result'])}"))
+            w1, f"Carry out this plan. {CHECKED}\n\n"
+                f"The task:\n{self.task}\n\nThe plan:\n{cut(plan['result'])}"))
         return self.review_loop(builder, w2, "Check this work against the task and the plan.\n\n"
                                 f"The task:\n{self.task}\n\nThe plan:\n{cut(plan['result'], 2)}",
                                 pieces=2)
