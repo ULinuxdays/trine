@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from helpers import TrioTestCase
@@ -82,6 +83,64 @@ class IsRunnerTests(TrioTestCase):
         pid = look("j4")
         look.kill_all()
         self.assertFalse(is_runner(pid, "j4"))
+
+
+    def test_lookalikes_are_identifiable_at_once(self):
+        # Regression: a just-started process's command line may be empty or partial
+        # for a while after Popen returns; a look-alike must already pass is_runner.
+        look = LookAlikes(self)
+        misses = []
+        for i in range(150):
+            pid = look(f"j{i}")
+            if not is_runner(pid, f"j{i}"):
+                misses.append(i)
+        look.kill_all()
+        self.assertEqual(misses, [], f"{len(misses)} of 150 not identifiable at once")
+
+
+class WaitForCmdlineTests(TrioTestCase):
+    def test_returns_true_once_the_tail_appears(self):
+        seen = iter([[], [], ["python", "-c"], ["python", "-m", "triolib.runner", "j7"]])
+        calls = []
+
+        def reader(pid):
+            calls.append(pid)
+            return next(seen)
+
+        self.assertTrue(context.wait_for_cmdline(os.getpid(), ["triolib.runner", "j7"],
+                                         read_cmdline=reader))
+        self.assertEqual(len(calls), 4)
+
+    def test_times_out(self):
+        start = time.monotonic()
+        self.assertFalse(context.wait_for_cmdline(os.getpid(), ["triolib.runner", "j7"], timeout=0.05,
+                                          read_cmdline=lambda pid: []))
+        self.assertTrue(0.05 <= time.monotonic() - start < 1, time.monotonic() - start)
+
+    def test_dead_process_returns_false_at_once(self):
+        calls = []
+
+        def reader(pid):
+            calls.append(pid)
+            return []
+
+        start = time.monotonic()
+        self.assertFalse(context.wait_for_cmdline(999999999, ["triolib.runner", "j7"],
+                                          read_cmdline=reader))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertLessEqual(len(calls), 1)
+
+    def test_vanished_process_is_not_an_error(self):
+        def reader(pid):
+            raise OSError("gone")
+
+        self.assertFalse(context.wait_for_cmdline(os.getpid(), ["triolib.runner", "j7"], timeout=0.5,
+                                          read_cmdline=reader))
+
+    def test_tail_must_be_at_the_end(self):
+        self.assertFalse(context.wait_for_cmdline(
+            os.getpid(), ["triolib.runner", "j7"], timeout=0.05,
+            read_cmdline=lambda pid: ["x", "triolib.runner", "j7", "extra"]))
 
 
 class WorkerContextTests(TrioTestCase):

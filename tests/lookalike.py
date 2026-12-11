@@ -6,6 +6,8 @@ sweep may signal a recorded runner, and that would hit the test process itself.
 import subprocess
 import sys
 
+from triolib.context import wait_for_cmdline
+
 _SLEEP = "import time; time.sleep(60)"
 
 
@@ -24,11 +26,14 @@ class LookAlikes:
         return self.start(["triolib.runner", str(job_id)]).pid
 
     def start(self, args: list[str]) -> subprocess.Popen:
-        """A sleeper with extra command-line arguments (any, not only runner-like)."""
+        """A sleeper with extra command-line arguments (any, not only runner-like).
+
+        Returned only once its command line shows `args`, as spawn_runner does."""
         proc = subprocess.Popen([sys.executable, "-c", _SLEEP, *args],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
         self.procs.append(proc)
+        wait_for_cmdline(proc.pid, list(args))
         return proc
 
     def kill_all(self) -> None:

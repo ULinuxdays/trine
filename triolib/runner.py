@@ -47,6 +47,10 @@ def spawn_runner(job_id: str) -> int:
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True, env=env)
     threading.Thread(target=proc.wait, daemon=True).start()   # reap: no zombie in the caller
+    # Do not hand out the pid until it is identifiable as this job's runner: a caller that
+    # checks it at once would otherwise see an empty command line and think it dead.
+    from . import context   # function-level: context imports this module
+    context.wait_for_cmdline(proc.pid, [context.RUNNER_MODULE, str(job_id)])
     return proc.pid
 
 

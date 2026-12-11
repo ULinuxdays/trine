@@ -345,6 +345,23 @@ class ProcessTests(RunnerTestCase):
         spawn_runner(j)
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
 
+    def test_spawn_runner_for_a_job_that_does_not_exist(self):
+        start = time.monotonic()
+        pid = spawn_runner("j-no-such-job")   # the runner exits on its own at once
+        self.assertIsInstance(pid, int)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+
+    def test_spawn_runner_waits_until_identifiable(self):
+        j = self.job()
+        calls = []
+        with mock.patch("triolib.context.wait_for_cmdline",
+                        side_effect=lambda pid, tail, **kw: calls.append((pid, tail)) or True):
+            pid = spawn_runner(j)
+        self.assertEqual(calls, [(pid, ["triolib.runner", j])])
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+
     def test_cancel(self):
         os.environ["FAKE_DELAY"] = "5"
         j = self.job()

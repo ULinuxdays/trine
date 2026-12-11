@@ -1,5 +1,6 @@
 """Am I running inside a trio worker, and how deep? Plus the runner identity check."""
 import os
+import time
 from pathlib import Path
 
 from .config import ConfigError, canonical_tool
@@ -8,6 +9,7 @@ from .store import Store
 
 RUNNER_MODULE = "triolib.runner"
 _MAX_HOPS = 4096   # a process tree is never this deep; guards against odd /proc data
+_CMDLINE_POLL_SECONDS = 0.005
 
 
 def ppid_from_stat(stat: str) -> int:
@@ -42,6 +44,29 @@ def is_runner(pid, job_id: str, read_cmdline=read_cmdline) -> bool:
         return runner_job(read_cmdline(pid)) == str(job_id)
     except (OSError, ValueError):
         return False
+
+
+def wait_for_cmdline(pid: int, tail: list[str], timeout: float = 10.0,
+                     read_cmdline=read_cmdline) -> bool:
+    """Wait until `pid`'s command line ends with `tail`.
+
+    Popen returns before a new child's command line is visible in /proc, so a pid
+    just started may briefly show an empty or partial one. False if the process is
+    gone or `timeout` runs out first.
+    """
+    tail = list(tail)
+    deadline = time.monotonic() + timeout
+    while pid_alive(pid):
+        try:
+            cmdline = read_cmdline(pid)
+        except OSError:
+            return False
+        if len(cmdline) >= len(tail) and cmdline[len(cmdline) - len(tail):] == tail:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_CMDLINE_POLL_SECONDS)
+    return False
 
 
 def runner_ancestors(pid=None, read_ppid=read_ppid, read_cmdline=read_cmdline) -> list[str]:
