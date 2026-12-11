@@ -12,7 +12,7 @@ import sqlite3
 import sys
 
 from . import __version__
-from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens
+from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens, skills_for
 from .context import runner_ancestors, worker_context
 from .jobs import Jobs, TrioError, usage_line
 from .paths import StateError
@@ -216,7 +216,7 @@ def team_start(jobs, ctx, a):
     run = jobs.start_run(a["mode"], a["spend"], cwd=a.get("cwd"), task=a.get("task", ""),
                          caller=ctx.get("caller"), manager=a.get("manager"),
                          workers=a.get("workers"), cap=cap)
-    return role_sheet(run)
+    return role_sheet(run, skills_for(jobs.config, run["spend"]))
 
 
 def delegate(jobs, ctx, a):

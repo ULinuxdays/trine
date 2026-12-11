@@ -152,6 +152,43 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(msg["sender"], "codex:j1")
         self.assertEqual(msg["body"], "use port 8080")
 
+    def started_with_option(self, tool="claude", **fields):
+        run_job(self.job(tool=tool, **fields))
+        calls = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
+        return [c["argv"].count("--disable-slash-commands") for c in calls]
+
+    def test_low_run_jobs_start_without_skills(self):
+        self.store.update_run(self.run_row["id"], spend="low")
+        self.assertEqual(self.started_with_option(), [1])
+
+    def test_high_run_jobs_start_with_skills(self):
+        self.store.update_run(self.run_row["id"], spend="high")
+        self.assertEqual(self.started_with_option(), [0])
+
+    def test_follow_ups_follow_the_level_too(self):
+        for spend, want in (("low", 1), ("high", 0)):
+            self.fake_log.write_text("")
+            self.store.update_run(self.run_row["id"], spend=spend)
+            self.assertEqual(self.started_with_option(
+                session_id="S1", parent="j1"), [want], spend)
+
+    def test_antigravity_follows_the_level_and_codex_ignores_it(self):
+        self.store.update_run(self.run_row["id"], spend="low")
+        self.assertEqual(self.started_with_option("antigravity"), [1])
+        os.environ["FAKE_LOG"] = str(self.tmp / "other.log")
+        self.fake_log = self.tmp / "other.log"
+        self.assertEqual(self.started_with_option("codex"), [0])
+
+    def test_a_level_gone_from_the_config_starts_without_the_option(self):
+        self.store.update_run(self.run_row["id"], spend="xhigh")   # not in this config
+        self.assertEqual(self.started_with_option(), [0])
+
+    def test_a_follow_up_with_a_schema_posts_no_notes(self):
+        self.replies({"match": "", "text": "{}\nNOTES FOR TEAMMATES:\nuse port 8080"})
+        j = self.job(tool="codex", schema={"type": "object"}, session_id="S1", parent="j1")
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(self.store.messages(self.run_row["id"]), [])
+
     def test_a_schema_job_posts_no_notes(self):
         self.replies({"match": "", "text": "{}\nNOTES FOR TEAMMATES:\nuse port 8080"})
         j = self.job(tool="codex", schema={"type": "object"})

@@ -128,6 +128,11 @@ Consequences for the build:
   interactive session each tool asks the person instead.
 - **Codex probes the server** with `resources/list` (its `list_mcp_resources`
   tool); trio answers with an empty list.
+- **Start-up cost and skills:** a one-word headless Claude job cost 13.6k, 11.6k and
+  13.6k fresh tokens as trio first started it, and 6.5k, 6.5k, 6.6k and 6.4k with
+  `--disable-slash-commands`; `--strict-mcp-config` on top made it no cheaper. On
+  Antigravity the same option took 2.8k to 2.2k. So the `low` and `medium` levels
+  start jobs without skills.
 
 ## Approaches considered
 
@@ -198,12 +203,15 @@ claude  team_start(lead, low)      → run r7 · ceiling 300k · codex@low, anti
 Defaults live in `~/.config/trio/config.toml` and are meant to be edited. The
 token ceilings are starting guesses to tune after build step 2.
 
-| Spend | Manager effort | Worker effort | Each worker's own subagents | Review rounds | Jobs at once | Run ceiling |
-|---|---|---|---|---|---|---|
-| `low` | medium | low | none | 1 | 2 | 300k tokens |
-| `medium` | high | low | up to 2 | 2 | 2 | 1M |
-| `high` | xhigh | medium | up to 4 | 3 | 3 | 3M |
-| `max` | max | high | worker decides | 5 | 3 | none, meter only |
+| Spend | Manager effort | Worker effort | Each worker's own subagents | Skills in jobs | Review rounds | Jobs at once | Run ceiling |
+|---|---|---|---|---|---|---|---|
+| `low` | medium | low | none | off | 1 | 2 | 300k tokens |
+| `medium` | high | low | up to 2 | off | 2 | 2 | 1M |
+| `high` | xhigh | medium | up to 4 | on | 3 | 3 | 3M |
+| `max` | max | high | worker decides | on | 5 | 3 | none, meter only |
+
+Each level also says whether jobs may use the tool's skills and slash commands
+(`skills`): off at `low` and `medium`, on at `high` and `max`.
 
 - A tier maps to each tool's own effort flag (`claude --effort`, Codex
   `model_reasoning_effort`, `agy --effort`). The model stays whatever that tool

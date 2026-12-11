@@ -14,6 +14,7 @@ class JobSpec:
     schema: "dict | None" = None
     schema_file: "str | None" = None
     model: "str | None" = None
+    skills: bool = True   # False: start without the tool's skills and slash commands
 
 
 @dataclass

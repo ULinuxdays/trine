@@ -216,6 +216,12 @@ class TeamStartTests(McpTestCase):
         self.assertEqual(run["manager"], "codex")   # the caller manages
         self.assertEqual(run["spend"], "low")
 
+    def test_the_role_sheet_says_whether_jobs_get_skills(self):
+        self.assertIn("subagents per job: none\nskills in jobs: off\n",
+                      self.ok("team_start", {"mode": "lead"}))
+        self.assertIn("skills in jobs: on\n",
+                      self.ok("team_start", {"mode": "lead", "spend": "high"}))
+
     def test_team_start_options(self):
         self.ok("team_start", {"mode": "pair", "spend": "medium", "task": "t", "cap": "500k",
                                "manager": "claude", "workers": ["agy"],

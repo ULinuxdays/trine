@@ -599,6 +599,23 @@ class ReadmeTests(SetupTestCase):
             "to Antigravity's own settings, for example `command(pytest)` under "
             "`permissions.allow`.", limits)
 
+    def test_readme_skills_column_and_paragraph(self):
+        text = (REPO / "README.md").read_text()
+        rows = [[c.strip().strip("`") for c in line.strip().strip("|").split("|")]
+                for line in text.splitlines() if line.startswith("| `")]
+        header = next(line for line in text.splitlines() if line.startswith("| Spend"))
+        cells = [c.strip() for c in header.strip("|").split("|")]
+        self.assertEqual(cells[3:5], ["Worker subagents", "Skills in jobs"])
+        got = {r[0]: r[4] for r in rows if r[0] in DEFAULTS["spend"]}
+        self.assertEqual(got, {k: "on" if v["skills"] else "off"
+                               for k, v in DEFAULTS["spend"].items()})
+        self.assertIn(
+            "The ceiling counts fresh input plus output tokens. Edit the levels in the config. "
+            "With skills off, jobs on Claude and Antigravity start without your skills and "
+            "slash commands, which about halves what a Claude job costs to start (roughly 14k "
+            "to 7k tokens). Set `skills = true` under `[spend.<level>]` to give them back.",
+            " ".join(text.split()))
+
     def test_readme_lines_of_this_wave(self):
         text = (REPO / "README.md").read_text()
         flat = " ".join(text.split())
@@ -633,6 +650,15 @@ class DesignDocTests(SetupTestCase):
         text = (REPO / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
         flat = " ".join(text.split())
         self.assertNotIn("makes the second job refuse", flat)
+        self.assertIn(
+            "Each level also says whether jobs may use the tool's skills and slash commands "
+            "(`skills`): off at `low` and `medium`, on at `high` and `max`.", flat)
+        self.assertIn(
+            "- **Start-up cost and skills:** a one-word headless Claude job cost 13.6k, 11.6k "
+            "and 13.6k fresh tokens as trio first started it, and 6.5k, 6.5k, 6.6k and 6.4k "
+            "with `--disable-slash-commands`; `--strict-mcp-config` on top made it no cheaper. "
+            "On Antigravity the same option took 2.8k to 2.2k. So the `low` and `medium` "
+            "levels start jobs without skills.", flat)
         for line in (
                 "- Ceiling: `--cap 1` stops the first job over its cap with a clear message. From "
                 "inside a tool, `trio cap <run> 100000` lets the manager go on; a `trio run` is "

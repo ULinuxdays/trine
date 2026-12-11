@@ -300,11 +300,28 @@ class CommandTests(unittest.TestCase):
             "--mode", "plan", "--model", "M", "--conversation", "SID",
             "--json-schema", json.dumps(SCHEMA)])
 
+    def test_skills_off_adds_the_option_once(self):
+        flag = "--disable-slash-commands"
+        for tool in ("claude", "antigravity"):
+            a = get_adapter(tool)
+            for extra in ({}, {"session_id": "S", "schema": SCHEMA, "model": "m"}):
+                on = a.command("bin", JobSpec("p", "low", False, **extra))
+                off = a.command("bin", JobSpec("p", "low", False, skills=False, **extra))
+                self.assertEqual(off.count(flag), 1, (tool, extra))
+                self.assertNotIn(flag, on)
+                self.assertEqual([w for w in off if w != flag], on)
+        c = get_adapter("codex")
+        for extra in ({}, {"session_id": "S", "schema": SCHEMA, "schema_file": "f"}):
+            self.assertEqual(c.command("bin", JobSpec("p", "low", False, **extra)),
+                             c.command("bin", JobSpec("p", "low", False, skills=False, **extra)))
+        self.assertIs(JobSpec("p", "low", False).skills, True)
+
     def test_dash_prompt_and_forbidden_strings(self):
         for tool in ("claude", "codex", "antigravity"):
             a = get_adapter(tool)
             for spec in (JobSpec("-rf", "max", False), JobSpec("-rf", "low", True,
-                         session_id="S", schema=SCHEMA, schema_file="f", model="m")):
+                         session_id="S", schema=SCHEMA, schema_file="f", model="m"),
+                         JobSpec("-rf", "low", True, skills=False)):
                 cmd = a.command("bin", spec)
                 self.assertIn("\n-rf", cmd)
                 self.assertNotIn("-rf", cmd)

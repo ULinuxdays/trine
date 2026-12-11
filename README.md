@@ -65,14 +65,17 @@ Add your own under `[modes.<name>]` in the config.
 
 ## Spend levels
 
-| Spend | Manager effort | Worker effort | Worker subagents | Review rounds | Jobs at once | Ceiling |
-|---|---|---|---|---|---|---|
-| `low` | medium | low | none | 1 | 2 | 300k tokens |
-| `medium` | high | low | up to 2 | 2 | 2 | 1M |
-| `high` | xhigh | medium | up to 4 | 3 | 3 | 3M |
-| `max` | max | high | any | 5 | 3 | none |
+| Spend | Manager effort | Worker effort | Worker subagents | Skills in jobs | Review rounds | Jobs at once | Ceiling |
+|---|---|---|---|---|---|---|---|
+| `low` | medium | low | none | off | 1 | 2 | 300k tokens |
+| `medium` | high | low | up to 2 | off | 2 | 2 | 1M |
+| `high` | xhigh | medium | up to 4 | on | 3 | 3 | 3M |
+| `max` | max | high | any | on | 5 | 3 | none |
 
 The ceiling counts fresh input plus output tokens. Edit the levels in the config.
+With skills off, jobs on Claude and Antigravity start without your skills and slash
+commands, which about halves what a Claude job costs to start (roughly 14k to 7k tokens).
+Set `skills = true` under `[spend.<level>]` to give them back.
 
 ## Known limits
 

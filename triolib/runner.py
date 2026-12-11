@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import paths
 from .adapters import JobSpec, ParseState, get_adapter
-from .config import load_config
+from .config import load_config, skills_for
 from .store import Store
 from .usage import Usage
 
@@ -150,6 +150,7 @@ class _Job:
         spec = JobSpec(prompt=self.job["prompt"], tier=self.job["tier"],
                        read_only=self.job["read_only"], session_id=self.job["session_id"],
                        schema=self.job["schema"],
+                       skills=skills_for(cfg, self.store.get_run(self.job["run_id"])["spend"]),
                        model=tool_cfg.get("models", {}).get(self.job["tier"]))
         if spec.schema is not None:
             schema_file = paths.schema_path(self.id)

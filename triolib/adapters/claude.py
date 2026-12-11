@@ -18,6 +18,8 @@ class ClaudeAdapter(Adapter):
         cmd = [bin, "-p", dash_safe(spec.prompt), "--output-format", "stream-json",
                "--verbose", "--effort", spec.tier, "--permission-mode",
                "plan" if spec.read_only else "auto"]
+        if not spec.skills:
+            cmd.append("--disable-slash-commands")
         if spec.model:
             cmd += ["--model", spec.model]
         if spec.session_id:

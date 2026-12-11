@@ -3,7 +3,8 @@ import unittest
 
 from helpers import TrioTestCase
 from triolib.config import (ConfigError, canonical_tool, fmt_tokens,
-                            load_config, parse_tokens)
+                            load_config, parse_tokens, skills_for)
+from triolib.config import DEFAULT_CONFIG_TOML
 from triolib import paths
 
 
@@ -23,8 +24,38 @@ class ConfigTests(TrioTestCase):
 
     def test_defaults_without_file(self):
         self.assertEqual(load_config()["spend"]["low"], {
-            "manager": "medium", "worker": "low", "subagents": 0,
+            "manager": "medium", "worker": "low", "subagents": 0, "skills": False,
             "review_rounds": 1, "parallel": 2, "ceiling": 300000})
+
+    def test_skills_defaults(self):
+        got = {k: v["skills"] for k, v in load_config()["spend"].items()}
+        self.assertEqual(got, {"low": False, "medium": False, "high": True, "max": True})
+
+    def test_a_level_override_without_skills_keeps_the_default(self):
+        c = self.cfg("[spend.low]\nceiling = 5\n[spend.high]\nceiling = 5\n")
+        self.assertEqual((c["spend"]["low"]["skills"], c["spend"]["high"]["skills"]),
+                         (False, True))
+
+    def test_a_custom_level_without_skills_gets_true(self):
+        c = self.cfg('[spend.xhigh]\nmanager = "max"\nworker = "high"\nsubagents = 1\n'
+                     'review_rounds = 1\nparallel = 1\nceiling = 5\n')
+        self.assertIs(skills_for(c, "xhigh"), True)
+        self.assertIs(skills_for(c, "gone"), True)
+        self.assertIs(skills_for(c, "low"), False)
+
+    def test_skills_must_be_a_boolean(self):
+        for bad in ("1", '"yes"', "0", "[true]"):
+            self.assertBad(f"[spend.low]\nskills = {bad}\n",
+                           "spend.low.skills: must be true or false")
+
+    def test_the_default_file_shows_skills_for_every_level(self):
+        for level, want in (("low", "false"), ("medium", "false"), ("high", "true"),
+                            ("max", "true")):
+            block = DEFAULT_CONFIG_TOML.split(f"[spend.{level}]\n")[1].split("\n[")[0]
+            lines = block.splitlines()
+            self.assertEqual(lines[lines.index(next(x for x in lines
+                                                    if x.startswith("subagents"))) + 1],
+                             f"skills = {want}")
 
     def test_partial_override_deep_merges(self):
         c = self.cfg("[spend.low]\nceiling = 5\n")

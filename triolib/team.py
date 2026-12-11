@@ -127,7 +127,7 @@ def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
     ])
 
 
-def role_sheet(run: dict) -> str:
+def role_sheet(run: dict, skills: bool = True) -> str:
     n = run["subagents"]
     subagents = "any" if n < 0 else "none" if n == 0 else f"up to {n}"
     ceiling = fmt_tokens(run["ceiling"]) if run["ceiling"] else "no ceiling"
@@ -137,6 +137,7 @@ def role_sheet(run: dict) -> str:
         f"manager: {run['manager']} (tiers up to {run['manager_tier']})",
         f"workers: {', '.join(run['workers'])} (tiers up to {run['worker_tier']})",
         f"subagents per job: {subagents}",
+        f"skills in jobs: {'on' if skills else 'off'}",
         f"review rounds: {run['review_rounds']}",
         f"jobs at once: {run['parallel']}",
         "",

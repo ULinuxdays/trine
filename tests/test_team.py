@@ -235,6 +235,12 @@ class RoleSheetTests(TrioTestCase):
             self.assertIn(want, sheet)
         self.assertTrue(sheet.rstrip().endswith(RECIPES["lead"].rstrip()))
 
+    def test_skills_line(self):
+        self.assertIn("subagents per job: none\nskills in jobs: off\nreview rounds: 1",
+                      role_sheet(RUN, skills=False))
+        self.assertIn("subagents per job: up to 4\nskills in jobs: on\nreview rounds: 1",
+                      role_sheet(dict(RUN, subagents=4), skills=True))
+
     def test_no_ceiling(self):
         self.assertIn("no ceiling", role_sheet(dict(RUN, ceiling=0)))
 

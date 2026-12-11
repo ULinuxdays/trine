@@ -33,6 +33,7 @@ antigravity = 1.0
 manager = "medium"
 worker = "low"
 subagents = 0
+skills = false
 review_rounds = 1
 parallel = 2
 ceiling = 300000
@@ -40,6 +41,7 @@ ceiling = 300000
 manager = "high"
 worker = "low"
 subagents = 2
+skills = false
 review_rounds = 2
 parallel = 2
 ceiling = 1000000
@@ -47,6 +49,7 @@ ceiling = 1000000
 manager = "xhigh"
 worker = "medium"
 subagents = 4
+skills = true
 review_rounds = 3
 parallel = 3
 ceiling = 3000000
@@ -54,6 +57,7 @@ ceiling = 3000000
 manager = "max"
 worker = "high"
 subagents = -1
+skills = true
 review_rounds = 5
 parallel = 3
 ceiling = 0
@@ -186,6 +190,8 @@ def _validate(cfg: dict, fail) -> None:
             tier(f"spend.{level}.{key}", s.get(key))
         if not _is_int(s.get("subagents")) or s["subagents"] < -1:
             fail(f"spend.{level}.subagents", "must be a whole number, -1 or more")
+        if not isinstance(s.get("skills", True), bool):
+            fail(f"spend.{level}.skills", "must be true or false")
         for key in ("review_rounds", "parallel"):
             if not _is_int(s.get(key)) or s[key] < (1 if key == "parallel" else 0):
                 fail(f"spend.{level}.{key}", "must be a whole number")
@@ -207,6 +213,12 @@ def _validate(cfg: dict, fail) -> None:
         for key in ("manager_tier", "worker_tier"):
             if key in m:
                 tier(f"{p}.{key}", m[key])
+
+
+def skills_for(config: dict, spend) -> bool:
+    """Whether jobs at this spend level may use the tool's skills; true for an unknown level."""
+    level = config["spend"].get(spend)
+    return level.get("skills", True) if isinstance(level, dict) else True
 
 
 def load_config(path: Path | None = None) -> dict:
