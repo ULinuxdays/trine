@@ -7,6 +7,7 @@ import json
 import os
 import selectors
 import signal
+import string
 import subprocess
 import sys
 import threading
@@ -25,10 +26,26 @@ TICK_SECONDS = 0.05   # how often limits are checked while the tool is quiet
 DRAIN_SECONDS = 1.0   # after the tool exits, how long to keep reading output still in the pipe
 
 
+NOTES_LIMIT = 1000
+_NO_NOTES = {"", "none", "n/a", "na", "nothing", "no notes"}
+_NOTE_TRIM = string.whitespace + ".!*_\"'`"
+
+
 def notes_from(text: str) -> str:
-    if NOTES_MARKER in text:
-        return text.rsplit(NOTES_MARKER, 1)[1].strip()
-    return text[:400]
+    """The notes after the last marker, or "" when there are none or they say nothing."""
+    if NOTES_MARKER not in text:
+        return ""
+    notes = text.rsplit(NOTES_MARKER, 1)[1].strip()
+    if notes.strip(_NOTE_TRIM).lower() in _NO_NOTES:
+        return ""
+    return notes if len(notes) <= NOTES_LIMIT else notes[:NOTES_LIMIT] + " …"
+
+
+def answer_without_notes(text: str) -> str:
+    """The answer before the last notes marker; the whole text when there is none."""
+    if NOTES_MARKER not in text:
+        return text
+    return text.rsplit(NOTES_MARKER, 1)[0].rstrip()
 
 
 def pid_alive(pid: int) -> bool:
@@ -211,8 +228,9 @@ class _Job:
                       finished=time.time())
         if self.adapter.cumulative and ran:
             fields["session_total"] = self.state.usage
-        if text.strip():
-            self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes_from(text))
+        notes = notes_from(text)
+        if notes:
+            self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes)
         self.store.update_job(self.id, **fields)
         return status
 

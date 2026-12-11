@@ -11,7 +11,7 @@ from unittest import mock
 from fake_env import isolate_fake_env
 from helpers import FAKES, FIXTURES, TrioTestCase
 from triolib import paths, runner
-from triolib.runner import notes_from, pid_alive, run_job, spawn_runner
+from triolib.runner import answer_without_notes, notes_from, pid_alive, run_job, spawn_runner
 from triolib.store import Store
 from triolib.usage import Usage
 
@@ -139,17 +139,35 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(msg["sender"], "codex:j1")
         self.assertEqual(msg["body"], "use port 8080")
 
-    def test_board_without_marker_gets_first_400_characters(self):
-        text = "word " * 200
-        self.replies({"match": "", "text": text})
-        run_job(self.job())
-        [msg] = self.store.messages(self.run_row["id"])
-        self.assertEqual(msg["body"], text[:400])
+    def test_board_gets_nothing_without_notes(self):
+        for text in ("word " * 200, "all good\nNOTES FOR TEAMMATES: none"):
+            self.replies({"match": "", "text": text})
+            run_job(self.job())
+            self.assertEqual(self.store.messages(self.run_row["id"]), [], text)
 
     def test_notes_from(self):
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\n- x"), "- x")
         self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES: x\nNOTES FOR TEAMMATES:\n y \n"), "y")
-        self.assertEqual(notes_from("  short  "), "  short  "[:400])
-        self.assertEqual(notes_from("z" * 500), "z" * 400)
+        self.assertEqual(notes_from("  short  "), "")
+        self.assertEqual(notes_from("z" * 500), "")
+        self.assertEqual(notes_from(""), "")
+        self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\n" + "n" * 1500),
+                         "n" * 1000 + " …")
+        self.assertEqual(notes_from("NOTES FOR TEAMMATES: " + "n" * 1000), "n" * 1000)
+
+    def test_notes_that_say_nothing(self):
+        for empty in ("None.", "**none**", "N/A", "nothing.", "", "  \n", "na", "No notes!",
+                      "`none`", "_None_", '"none"', "'n/a'"):
+            self.assertEqual(notes_from(f"answer\nNOTES FOR TEAMMATES: {empty}"), "", empty)
+        self.assertEqual(notes_from("answer\nNOTES FOR TEAMMATES: none of the tests pass"),
+                         "none of the tests pass")
+
+    def test_answer_without_notes(self):
+        self.assertEqual(answer_without_notes("done it\n\nNOTES FOR TEAMMATES:\n- file is x"),
+                         "done it")
+        self.assertEqual(answer_without_notes("a NOTES FOR TEAMMATES: b\nNOTES FOR TEAMMATES: c"),
+                         "a NOTES FOR TEAMMATES: b")
+        self.assertEqual(answer_without_notes("  plain answer \n"), "  plain answer \n")
 
     def test_codex_resume_subtracts_parent_session_total(self):
         parent = self.job(tool="codex", status="done", session_id="01a265b3",
