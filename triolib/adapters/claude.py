@@ -35,12 +35,14 @@ class ClaudeAdapter(Adapter):
             message = event.get("message")
             if not isinstance(message, dict):
                 return
-            for block in message.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    state.text = str(block.get("text", ""))
+            content = message.get("content")
+            for block in content if isinstance(content, list) else ():
+                if isinstance(block, dict) and block.get("type") == "text" \
+                        and isinstance(block.get("text"), str):
+                    state.text = block["text"]
             if isinstance(message.get("usage"), dict):
                 seen = state.scratch.setdefault("messages", {})
-                seen[message.get("id")] = _usage(message["usage"])
+                seen[str(message.get("id"))] = _usage(message["usage"])
                 state.usage = sum(seen.values(), Usage())
         elif kind == "result":
             state.finished = True

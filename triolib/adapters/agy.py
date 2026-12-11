@@ -44,7 +44,7 @@ class AgyAdapter(Adapter):
     @staticmethod
     def _agent_step(state: ParseState, step: dict) -> None:
         index = step.get("step_index")
-        if state.scratch.get("step") != index:
+        if "text" not in state.scratch or state.scratch.get("step") != index:
             state.scratch["step"] = index
             state.scratch["text"] = ""
         delta = step.get("text_delta")

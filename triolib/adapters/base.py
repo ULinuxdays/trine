@@ -47,7 +47,7 @@ def parse_line(line: str) -> "dict | None":
     """The JSON object on this line, or None for anything else."""
     try:
         event = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return event if isinstance(event, dict) else None
 

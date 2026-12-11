@@ -29,11 +29,12 @@ class CodexAdapter(Adapter):
             state.session_id = event["thread_id"]
         elif kind == "item.completed":
             item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                state.text = str(item.get("text", ""))
+            if (isinstance(item, dict) and item.get("type") == "agent_message"
+                    and isinstance(item.get("text"), str)):
+                state.text = item["text"]
                 try:
                     parsed = json.loads(state.text)
-                except ValueError:
+                except (ValueError, RecursionError):
                     parsed = None
                 state.structured = parsed if isinstance(parsed, dict) else None
         elif kind == "turn.completed":

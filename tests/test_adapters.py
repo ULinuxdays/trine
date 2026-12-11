@@ -113,6 +113,57 @@ class RobustnessTests(unittest.TestCase):
         self.assertTrue(state.error)
 
 
+BAD_VALUES = (None, 5, "s", [], [1], [[1]], {}, {"a": [1]}, True)
+SPECIFIC = {
+    "claude": ['{"type":"assistant","message":{"content":5}}',
+               '{"type":"assistant","message":{"id":[1],"usage":{}}}',
+               '{"type":"assistant","message":{"content":[1,null,"x",[2]]}}'],
+    "codex": ['{"type":"item.completed","item":{"type":"agent_message","text":5}}'],
+    "agy": ['{"event":"step_update","step_update":{"step_type":"agent_response","step_index":[1],"text_delta":5}}'],
+}
+
+
+def mutations(node):
+    """Every copy of node with one nested value replaced by a bad value."""
+    if isinstance(node, dict):
+        for key in node:
+            for bad in BAD_VALUES:
+                yield {**node, key: bad}
+            for sub in mutations(node[key]):
+                yield {**node, key: sub}
+    elif isinstance(node, list):
+        for i in range(len(node)):
+            for sub in mutations(node[i]):
+                yield node[:i] + [sub] + node[i + 1:]
+
+
+class MalformedLineTests(unittest.TestCase):
+    TOOLS = (("claude", "claude-write"), ("codex", "codex-resume-schema"),
+             ("agy", "agy-write"))
+
+    def snapshot(self, s):
+        return (s.session_id, s.text, s.structured, s.usage, s.finished, s.error)
+
+    def test_specific_lines_leave_state_unchanged(self):
+        for tool, name in self.TOOLS:
+            adapter, state = get_adapter(tool), ParseState()
+            before = self.snapshot(state)
+            for line in SPECIFIC[tool] + ["[" * 100000 + "]" * 100000]:
+                adapter.feed(state, line)
+                self.assertEqual(before, self.snapshot(state), (tool, line[:80]))
+
+    def test_no_line_shape_raises(self):
+        for tool, name in self.TOOLS:
+            adapter = get_adapter(tool)
+            for line in lines(name):
+                for mutated in mutations(json.loads(line)):
+                    state = ParseState()
+                    try:
+                        adapter.feed(state, json.dumps(mutated))
+                    except Exception as exc:
+                        self.fail(f"{tool} raised {exc!r} on {json.dumps(mutated)[:200]}")
+
+
 class CommandTests(unittest.TestCase):
     def doing(self, **kw):
         return JobSpec("do it", "high", False, **kw)
