@@ -180,6 +180,11 @@ class Store:
             "SELECT * FROM jobs WHERE run_id = ? ORDER BY n", (run_id,)).fetchall()
         return [self._row_to_dict(r, _JOB_FIELDS, "j") for r in rows]
 
+    def jobs_created_since(self, since: float) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM jobs WHERE created >= ? ORDER BY n", (since,)).fetchall()
+        return [self._row_to_dict(r, _JOB_FIELDS, "j") for r in rows]
+
     def update_job(self, job_id, **fields) -> None:
         self._update("jobs", _JOB_FIELDS, "j", job_id, fields)
 

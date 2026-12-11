@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from .config import DEFAULT_CONFIG_TOML, TOOLS, ConfigError, load_config
-from .paths import config_path, state_dir
+from .paths import config_path, state_home
 
 TIMEOUT = 30
 REPO = Path(__file__).resolve().parent.parent
@@ -143,11 +143,13 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
     for tool in TOOLS:
         if found[tool]:
             _run(unregister[tool])   # nothing to remove is fine
+    registered = set()
     for tool in TOOLS:
         if not found[tool]:
             continue
         done, reason = _run(register[tool])
         if done:
+            registered.add(tool)
             out(f"✓ {tool}: registered the trio MCP server with {_bin(config, tool)}")
         else:
             out(f"✗ {tool}: {reason}")
@@ -156,6 +158,9 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
     source = repo / "skill" / "SKILL.md"
     for tool, folder in skill_dirs(home).items():
         if not found[tool]:
+            continue
+        if tool not in registered:
+            out(f"✗ {tool}: skill not copied (registration failed)")
             continue
         if _linked_skill(tool, folder, out):
             ok = False
@@ -241,7 +246,7 @@ def _remove(repo: Path, home: Path, out) -> int:
         ok = False
 
     out(f"Kept the config: {config_path()}")
-    out(f"Kept the state folder: {state_dir()}")
+    out(f"Kept the state folder: {state_home()}")
     out("Delete them yourself if you no longer want them.")
     return 0 if ok else 1
 
@@ -262,7 +267,7 @@ def doctor(home: Path, out=print) -> int:
     config = _load(out)
     if config is None:
         return 1
-    out(f"state: {state_dir()}")
+    out(f"state: {state_home()}")
 
     ok = True
 

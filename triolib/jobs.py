@@ -1,4 +1,5 @@
 """The one gate through which jobs are started, replied to, waited on, cancelled or counted."""
+import datetime
 import os
 import shutil
 import signal
@@ -64,6 +65,28 @@ class Jobs:
 
     def _used(self, jobs: list) -> int:
         return sum(self.counted(j) for j in jobs)
+
+    def usage_by_day(self, days: int, now: "float | None" = None) -> list:
+        """What jobs counted on each of the last `days` local calendar days, newest day first.
+
+        A job belongs to the day it was created. Raises OverflowError for a range of days that
+        is too large to be dates."""
+        today = datetime.date.fromtimestamp(time.time() if now is None else now)
+        first = today - datetime.timedelta(days=days - 1)
+        start = datetime.datetime.combine(first, datetime.time.min).timestamp()
+        per_day = {}
+        for job in self.store.jobs_created_since(start):
+            day = datetime.date.fromtimestamp(job["created"])
+            if day > today:
+                continue
+            entry = per_day.setdefault(day, {"day": day, "tools": {}, "jobs": 0,
+                                             "counted": 0, "estimated": False})
+            counted = self.counted(job)
+            entry["tools"][job["tool"]] = entry["tools"].get(job["tool"], 0) + counted
+            entry["jobs"] += 1
+            entry["counted"] += counted
+            entry["estimated"] = entry["estimated"] or job["usage"].estimated
+        return [per_day[day] for day in sorted(per_day, reverse=True)]
 
     # -- runs
 

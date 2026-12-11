@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, paths
-from .config import DEFAULTS, ConfigError, fmt_tokens, load_config, parse_tokens
+from .config import DEFAULTS, TOOLS, ConfigError, fmt_tokens, load_config, parse_tokens
 from .context import worker_context
 from .engine import run_mode
 from .jobs import Jobs, TrioError, usage_line
@@ -211,6 +211,39 @@ def cmd_cap(jobs: Jobs, args) -> int:
     return EXIT_DONE
 
 
+def _usage_line(label: str, entry: dict) -> str:
+    tools = " · ".join(f"{tool} {fmt_tokens(entry['tools'][tool])}"
+                       for tool in TOOLS if tool in entry["tools"])
+    jobs = f"{entry['jobs']} job" + ("" if entry["jobs"] == 1 else "s")
+    line = f"{label}  {fmt_tokens(entry['counted'])}  {tools}  {jobs}"
+    return line + (" ~estimated" if entry["estimated"] else "")
+
+
+def cmd_usage(jobs: Jobs, args) -> int:
+    bad = TrioError("--days must be a whole number of days, 1 or more")
+    if not (args.days.isascii() and args.days.isdigit()) or int(args.days) < 1:
+        raise bad
+    days = int(args.days)
+    try:
+        rows = jobs.usage_by_day(days)
+    except (OverflowError, ValueError, OSError):   # more days than there are dates
+        raise bad from None
+    if not rows:
+        print(f"no jobs in the last {days} day" + ("" if days == 1 else "s"))
+        return EXIT_DONE
+    for row in rows:
+        print(_usage_line(str(row["day"]), row))
+    tools = {}
+    for row in rows:
+        for tool, counted in row["tools"].items():
+            tools[tool] = tools.get(tool, 0) + counted
+    total = {"tools": tools, "jobs": sum(r["jobs"] for r in rows),
+             "counted": sum(r["counted"] for r in rows),
+             "estimated": any(r["estimated"] for r in rows)}
+    print(_usage_line("total".ljust(10), total))
+    return EXIT_DONE
+
+
 # -- commands that need no store
 
 
@@ -243,13 +276,19 @@ def _parser() -> argparse.ArgumentParser:
                                 "and antigravity under a spend dial.")
     p.add_argument("--version", action="version", version=f"trio {__version__}")
     sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    try:
+        config = load_config()
+    except ConfigError:   # the help must still print; a command that needs the config reports it
+        config = DEFAULTS
+    modes, levels = ", ".join(config["modes"]), ", ".join(config["spend"])
 
     run = sub.add_parser("run", help="run a team on a task until it is done")
-    run.add_argument("--mode", default="lead", help="team mode (default lead)")
-    run.add_argument("--spend", default="low", help="spend level (default low)")
+    run.add_argument("--mode", default="lead", help=f"team mode: {modes} (default lead)")
+    run.add_argument("--spend", default="low", help=f"spend level: {levels} (default low)")
     run.add_argument("--cap", help="token ceiling for the run, e.g. 500k or 2M")
-    run.add_argument("--manager", help="tool that manages the team")
-    run.add_argument("--workers", help="comma-separated worker tools, e.g. codex,agy")
+    run.add_argument("--manager", help="tool that manages the team: claude, codex or antigravity")
+    run.add_argument("--workers", help="comma-separated worker tools, e.g. codex,antigravity "
+                     "(agy also works)")
     run.add_argument("--cwd", help="folder the tools work in (default: here)")
     run.add_argument("task", help="what the team should do")
     run.set_defaults(handler=cmd_run)
@@ -270,6 +309,10 @@ def _parser() -> argparse.ArgumentParser:
     cap.add_argument("run")
     cap.add_argument("tokens", help="e.g. 500k or 2M")
     cap.set_defaults(handler=cmd_cap)
+
+    usage = sub.add_parser("usage", help="show tokens used per day")
+    usage.add_argument("--days", default="7", help="how many days, today included (default 7)")
+    usage.set_defaults(handler=cmd_usage)
 
     sub.add_parser("mcp", help="serve trio's tools over MCP on stdio") \
         .set_defaults(plain=cmd_mcp)

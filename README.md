@@ -28,6 +28,7 @@ trio status            # the newest five runs; trio status r7 for one run
 trio log j3            # a job's full answer
 trio stop r7           # stop a run; trio stop j3 cancels one job
 trio cap r7 2M         # raise the ceiling of a run an agent is still driving (0 for none)
+trio usage             # tokens trio's jobs used per day, last 7 days (--days N)
 ```
 
 `trio run` exits 0 when done, 3 when done with review issues left unresolved, 1 when stopped or
@@ -84,6 +85,8 @@ Set `skills = true` under `[spend.<level>]` to give them back.
 - All workers share the working folder. trio asks the manager to give them separate
   files, but does not enforce it.
 - A job over its budget is stopped only as promptly as its tool reports usage.
+- The first Claude job after about an hour without one costs about 18k tokens more than
+  the next ones: Claude Code writes its prompt cache then, and trio counts cache writes.
 - A read-only job (a checker, a council answer) can run commands only on Codex. Claude
   refuses them and carries on; Antigravity refuses what nobody is there to approve. trio
   tells the worker so, and if a call is refused anyway it asks once more for an answer. To

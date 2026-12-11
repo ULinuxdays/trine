@@ -144,13 +144,14 @@ class _Job:
         tool_cfg = cfg["tools"][self.tool]
         self.weight = cfg["weights"].get(self.tool, 1.0)
         self.deadline = time.monotonic() + cfg["job_timeout_minutes"] * 60
-        self.cwd = self.store.get_run(self.job["run_id"])["cwd"]
+        run = self.store.get_run(self.job["run_id"])
+        self.cwd = run["cwd"]
         self.bin = tool_cfg["bin"]
 
         spec = JobSpec(prompt=self.job["prompt"], tier=self.job["tier"],
                        read_only=self.job["read_only"], session_id=self.job["session_id"],
                        schema=self.job["schema"],
-                       skills=skills_for(cfg, self.store.get_run(self.job["run_id"])["spend"]),
+                       skills=skills_for(cfg, run["spend"]),
                        model=tool_cfg.get("models", {}).get(self.job["tier"]))
         if spec.schema is not None:
             schema_file = paths.schema_path(self.id)

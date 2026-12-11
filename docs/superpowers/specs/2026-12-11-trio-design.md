@@ -133,6 +133,7 @@ Consequences for the build:
   `--disable-slash-commands`; `--strict-mcp-config` on top made it no cheaper. On
   Antigravity the same option took 2.8k to 2.2k. So the `low` and `medium` levels
   start jobs without skills.
+- **Real runs with skills off** (`low`): `pair` 23k tokens (30k before) and `lead` 22k (43k before). The first Claude job after about an hour without one cost about 18k more (a `lead` run right after the change cost 58k): Claude Code writes its prompt cache then, and trio counts cache writes as fresh input.
 
 ## Approaches considered
 
@@ -312,6 +313,9 @@ restriction on `delegate`.
 - A `trio run` that stops at its ceiling cannot be continued: start it again
   with a higher `--cap`. `trio cap` is for a run an agent inside a tool is
   still driving.
+- The first Claude job after about an hour without one costs about 18k tokens
+  more than the next ones: Claude Code writes its prompt cache then, and trio
+  counts cache writes.
 - A run driven from inside a tool is never marked done: `trio status` shows it
   `idle` once its jobs have finished.
 

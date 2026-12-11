@@ -449,6 +449,16 @@ class RefusalTests(RunnerTestCase):
         self.assertEqual(log[3], "trio: tool call refused (command); asking once more for an answer")
         self.assertEqual(paths.err_path(j).read_text().count("jetski"), 1)
 
+    def test_skills_off_applies_to_the_ask_again_turn(self):
+        self.deny("command")
+        self.store.update_run(self.run_row["id"], spend="low")
+        self.replies({"match": "was refused", "text": "answer"})
+        j = self.job(tool="antigravity")
+        self.assertEqual(run_job(j), "done")
+        first, second = self.calls()
+        self.assertEqual(self.flag(second, "-p"), ASK_AGAIN)
+        self.assertEqual([a.count("--disable-slash-commands") for a in (first, second)], [1, 1])
+
     def test_live_usage_in_second_turn_includes_first(self):
         self.deny("command")
         os.environ["FAKE_DELAY"] = "0.1"

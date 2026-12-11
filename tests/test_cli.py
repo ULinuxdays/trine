@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import errno
 import io
 import json
@@ -22,6 +23,7 @@ from triolib.config import load_config
 from triolib.jobs import Jobs
 from triolib.runner import pid_alive
 from triolib.store import Store
+from triolib.usage import Usage
 
 REPO = Path(__file__).resolve().parent.parent
 TRIO = REPO / "trio"
@@ -774,6 +776,146 @@ class InProcessTests(CliTestCase):
             self.assertEqual(main([]), 2)
             self.assertEqual(main(["frobnicate"]), 2)
         self.assertIn("usage:", err.getvalue())
+
+
+class UsageCommandTests(CliTestCase):
+    ZONE = "XXX-5"   # POSIX for UTC+5: local days differ from UTC days for part of every day
+
+    def setUp(self):
+        super().setUp()
+        saved = os.environ.get("TZ")
+        self.addCleanup(self.restore_zone, saved)
+        os.environ["TZ"] = self.ZONE
+        time.tzset()
+        self.today = datetime.date.today()
+        self.store_ = self.store()
+        self.run_id = self.store_.create_run(cwd=str(self.work), task="t")["id"]
+
+    @staticmethod
+    def restore_zone(saved):
+        if saved is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = saved
+        time.tzset()
+
+    def at(self, days_ago, hour=12, minute=0, second=0):
+        day = self.today - datetime.timedelta(days=days_ago)
+        return datetime.datetime.combine(day, datetime.time(hour, minute, second)).timestamp()
+
+    def day(self, days_ago):
+        return str(self.today - datetime.timedelta(days=days_ago))
+
+    def job(self, days_ago, tool, fresh, output=0, estimated=False, **when):
+        job = self.store_.create_job(run_id=self.run_id, tool=tool, role="worker", tier="low",
+                                     usage=Usage(fresh, 7, output, estimated))
+        self.store_.conn.execute("UPDATE jobs SET created = ? WHERE n = ?",
+                                 (self.at(days_ago, **when), int(job["id"][1:])))
+
+    def usage(self, *args):
+        return self.ok("usage", *args, TZ=self.ZONE)
+
+    def test_lines_per_day_newest_first_and_total(self):
+        self.job(0, "claude", 200000, 51000)
+        self.job(0, "codex", 90000, 6000)
+        self.job(0, "antigravity", 65000)
+        self.job(2, "codex", 13000)
+        self.job(2, "claude", 9000, 1000, hour=1)
+        self.job(3, "claude", 5000, estimated=True)
+        self.job(6, "claude", 1000)
+        self.job(7, "claude", 99999)   # one day too old
+        t, d2, d3, d6 = (self.day(n) for n in (0, 2, 3, 6))
+        self.assertEqual(self.usage(), "\n".join([
+            f"{t}  412k  claude 251k · codex 96k · antigravity 65k  3 jobs",
+            f"{d2}  23k  claude 10k · codex 13k  2 jobs",
+            f"{d3}  5k  claude 5k  1 job ~estimated",
+            f"{d6}  1k  claude 1k  1 job",
+            "total       441k  claude 267k · codex 109k · antigravity 65k  7 jobs ~estimated",
+        ]) + "\n")
+
+    def test_days_option_widens_and_narrows_the_period(self):
+        self.job(0, "claude", 3000)
+        self.job(1, "codex", 4000)
+        self.job(7, "claude", 5000)
+        self.assertEqual(self.usage("--days", "1"), "\n".join([
+            f"{self.day(0)}  3k  claude 3k  1 job",
+            "total       3k  claude 3k  1 job"]) + "\n")
+        self.assertEqual(self.usage("--days", "8").splitlines()[-1],
+                         "total       12k  claude 8k · codex 4k  3 jobs")
+
+    def test_weights_are_applied_like_status(self):
+        self.write_config("[weights]\nclaude = 2.0\n")
+        self.job(0, "claude", 1000)
+        self.assertEqual(self.usage().splitlines()[0],
+                         f"{self.day(0)}  2k  claude 2k  1 job")
+
+    def test_local_midnight_decides_the_day(self):
+        self.job(1, "claude", 1000, hour=23, minute=59, second=59)
+        self.job(0, "codex", 2000, hour=0, minute=0, second=0)
+        self.assertEqual(self.usage("--days", "2").splitlines()[:2], [
+            f"{self.day(0)}  2k  codex 2k  1 job",
+            f"{self.day(1)}  1k  claude 1k  1 job"])
+        self.assertEqual(self.usage("--days", "1").splitlines()[:1],
+                         [f"{self.day(0)}  2k  codex 2k  1 job"])
+
+    def test_no_jobs(self):
+        self.job(9, "claude", 1000)
+        self.assertEqual(self.usage(), "no jobs in the last 7 days\n")
+        self.assertEqual(self.usage("--days", "1"), "no jobs in the last 1 day\n")
+        self.assertEqual(self.usage("--days", "2"), "no jobs in the last 2 days\n")
+
+    def test_bad_days_are_refused_in_one_line(self):
+        for bad in ("0", "-3", "1.5", "x", "", "²", "99999999999999999999", "1000000"):
+            self.assertEqual(self.fails("usage", "--days", bad),
+                             "trio: --days must be a whole number of days, 1 or more\n", bad)
+
+    def test_unusable_state_folder(self):
+        state = self.tmp / "state-file"
+        state.write_text("not a folder")
+        out = self.trio("usage", TRIO_HOME=str(state))
+        self.assertEqual((out.returncode, out.stdout), (1, ""))
+        self.assertRegex(out.stderr, "^trio: cannot use the state folder [^\n]+\n$")
+
+    def test_top_level_help_lists_it(self):
+        self.assertIn("  usage     show tokens used per day\n", self.ok("--help"))
+
+
+class HelpNamesTheChoicesTests(CliTestCase):
+    MODE = "mode"
+
+    def run_help(self):
+        return " ".join(self.ok("run", "--help").split())
+
+    def test_built_in_names(self):
+        text = self.run_help()
+        for line in ("--mode MODE team mode: lead, council, relay, pair (default lead)",
+                     "--spend SPEND spend level: low, medium, high, max (default low)",
+                     "--manager MANAGER tool that manages the team: claude, codex or "
+                     "antigravity",
+                     "--workers WORKERS comma-separated worker tools, e.g. codex,antigravity "
+                     "(agy also works)"):
+            self.assertIn(line, text)
+
+    def test_a_custom_mode_and_level_appear_in_the_config_order(self):
+        self.write_config('[modes.duo]\nflow = "pair"\n'
+                          "[spend.xhigh]\nmanager = \"max\"\nworker = \"max\"\n"
+                          "subagents = 0\nskills = true\nreview_rounds = 1\nparallel = 1\n"
+                          "ceiling = 0\n")
+        text = self.run_help()
+        self.assertIn("team mode: lead, council, relay, pair, duo (default lead)", text)
+        self.assertIn("spend level: low, medium, high, max, xhigh (default low)", text)
+
+    def test_a_broken_config_still_prints_the_help(self):
+        self.config_file.write_text("this is [not toml")
+        out = self.trio("run", "--help")
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        self.assertIn("team mode: lead, council, relay, pair (default lead)", out.stdout)
+        self.assertIn("spend level: low, medium, high, max (default low)", out.stdout)
+
+    def test_a_broken_config_is_still_reported_by_commands(self):
+        self.config_file.write_text("this is [not toml")
+        self.assertRegex(self.fails("status"), "^trio: .*not valid TOML")
+        self.assertFalse((self.home / "trio.db").exists())
 
 
 def cli_fakes(name):

@@ -201,6 +201,17 @@ class SetupTests(SetupTestCase):
         self.assertIn("✗ codex: exit code 1", self.lines)
         self.assertFalse(any(line.startswith("✗ claude") for line in self.lines))
 
+    def test_failed_registration_copies_no_skill(self):
+        self.write_bins(codex="/bin/false")
+        self.assertEqual(self.setup(), 1)
+        self.assertIn("✗ codex: exit code 1", self.lines)
+        self.assertIn("✗ codex: skill not copied (registration failed)", self.lines)
+        dirs = skill_dirs(self.user_home)
+        self.assertFalse((dirs["codex"] / "SKILL.md").exists())
+        for tool in ("claude", "antigravity"):
+            self.assertTrue((dirs[tool] / "SKILL.md").is_file(), tool)
+            self.assertFalse(any(line.startswith(f"✗ {tool}") for line in self.lines), tool)
+
     def test_hung_command_times_out(self):
         slow = self.tmp / "slow"
         slow.write_text("#!/bin/sh\nexec /usr/bin/sleep 10\n")
@@ -362,6 +373,12 @@ class RemoveTests(SetupTestCase):
         self.assertEqual(target.read_text(), "not trio's")
         self.assertIn(f"✗ codex: skill file {skill} is a link; left alone", self.lines)
 
+    def test_remove_does_not_create_the_state_folder(self):
+        self.assertFalse(self.home.exists())
+        self.assertEqual(self.setup(remove=True), 0, self.lines)
+        self.assertIn(f"Kept the state folder: {self.home}", self.lines)
+        self.assertFalse(self.home.exists())
+
     def test_remove_twice(self):
         self.assertEqual(self.setup(remove=True), 0, self.lines)
         self.assertEqual(self.setup(remove=True), 0, self.lines)
@@ -377,6 +394,14 @@ class DoctorTests(SetupTestCase):
 
     def crosses(self):
         return [line for line in self.lines if line.startswith("✗ ")]
+
+    def test_doctor_does_not_create_the_state_folder(self):
+        self.assertEqual(self.setup(), 0, self.lines)
+        os.environ["FAKE_MCP_LIST"] = "1"
+        self.assertFalse(self.home.exists())
+        self.assertEqual(self.doctor(), 0, self.lines)
+        self.assertIn(f"state: {self.home}", self.lines)
+        self.assertFalse(self.home.exists())
 
     def test_all_good_after_setup(self):
         self.assertEqual(self.setup(), 0, self.lines)
@@ -632,6 +657,12 @@ class ReadmeTests(SetupTestCase):
                 "settings: it names the rule when it refuses, for example "
                 "`mcp(trio/team_start)`."):
             self.assertIn(line, flat)
+        self.assertIn("trio usage             # tokens trio's jobs used per day, last 7 days "
+                      "(--days N)", text)
+        self.assertIn(
+            "- The first Claude job after about an hour without one costs about 18k tokens "
+            "more than the next ones: Claude Code writes its prompt cache then, and trio "
+            "counts cache writes.", limits)
         self.assertIn("trio cap r7 2M         # raise the ceiling of a run an agent is still "
                       "driving (0 for none)", text)
         for line in (
@@ -677,5 +708,12 @@ class DesignDocTests(SetupTestCase):
                 "`mcp(trio/team_start)`, and the turn ends with no answer. In an interactive "
                 "session each tool asks the person instead.",
                 "- **Codex probes the server** with `resources/list` (its `list_mcp_resources` "
-                "tool); trio answers with an empty list."):
+                "tool); trio answers with an empty list.",
+                "- **Real runs with skills off** (`low`): `pair` 23k tokens (30k before) and "
+                "`lead` 22k (43k before). The first Claude job after about an hour without one "
+                "cost about 18k more (a `lead` run right after the change cost 58k): Claude Code "
+                "writes its prompt cache then, and trio counts cache writes as fresh input.",
+                "- The first Claude job after about an hour without one costs about 18k tokens "
+                "more than the next ones: Claude Code writes its prompt cache then, and trio "
+                "counts cache writes."):
             self.assertIn(line, flat)
