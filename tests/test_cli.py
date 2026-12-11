@@ -1,0 +1,355 @@
+import contextlib
+import io
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+from unittest import mock
+
+from fake_env import isolate_fake_env
+from helpers import TrioTestCase
+from triolib import __version__
+from triolib.cli import main
+from triolib.runner import pid_alive
+from triolib.store import Store
+
+REPO = Path(__file__).resolve().parent.parent
+TRIO = REPO / "trio"
+TIMEOUT = 60
+CHECK_REPLY = {"match": "check", "structured": {"ok": True, "issues": []},
+               "text": '{"ok": true, "issues": []}'}
+DOER_REPLY = {"match": "write hello", "text": "hello written to hello.txt"}
+WORKER_CHANGE_REFUSAL = ("this agent is a trio worker (depth 1); "
+                         "workers cannot change runs or the installation")
+
+
+def wait_for(check, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.05)
+    return check()
+
+
+class CliTestCase(TrioTestCase):
+    def setUp(self):
+        super().setUp()
+        isolate_fake_env(self)
+        self.write_config()
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        os.environ["FAKE_REPLIES"] = json.dumps([CHECK_REPLY, DOER_REPLY])
+        self.addCleanup(self.kill_leftovers)   # runs last: only matters after a failure
+        self.addCleanup(self.assert_nothing_left)
+
+    def env(self, **extra):
+        return {**os.environ, **extra}
+
+    def trio(self, *args, stdin=None, **extra_env):
+        return subprocess.run([str(TRIO), *args], cwd=self.work, env=self.env(**extra_env),
+                              input=stdin, capture_output=True, text=True, timeout=TIMEOUT)
+
+    def ok(self, *args, **extra_env):
+        out = self.trio(*args, **extra_env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.stderr, "")
+        return out.stdout
+
+    def fails(self, *args, **extra_env):
+        out = self.trio(*args, **extra_env)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertTrue(out.stderr.startswith("trio: "), out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+        return out.stderr
+
+    def calls(self):
+        if not self.fake_log.exists():
+            return []
+        return [json.loads(line) for line in self.fake_log.read_text().splitlines()]
+
+    def store(self):
+        store = Store()
+        self.addCleanup(store.close)
+        return store
+
+    def leftovers(self):
+        """Fakes, runners and trio commands started by this test and still alive."""
+        marker = f"FAKE_LOG={self.fake_log}".encode()
+        kinds = (b"fake_tool.py", b"triolib.runner", str(TRIO).encode())
+        found = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit() or int(proc.name) == os.getpid():
+                continue
+            try:
+                env = (proc / "environ").read_bytes().split(b"\0")
+                cmdline = (proc / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if marker in env and any(k in cmdline for k in kinds) and pid_alive(int(proc.name)):
+                found.append((int(proc.name), cmdline))
+        return found
+
+    def kill_leftovers(self):
+        for pid, _ in self.leftovers():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+    def assert_nothing_left(self):
+        self.assertTrue(wait_for(lambda: not self.leftovers(), 15), self.leftovers())
+
+
+class RunTests(CliTestCase):
+    def test_pair_run_then_status_log_and_stop(self):
+        out = self.trio("run", "--mode", "pair", "--spend", "low", "write hello")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertEqual(lines[0], "run r1 · pair · low · ceiling 300k")
+        self.assertTrue(lines[-1].startswith("done · used "), lines)
+        self.assertIn("hello written to hello.txt", out.stdout)
+
+        doer, checker = self.calls()
+        self.assertEqual(doer["tool"], "claude")
+        self.assertIn(["--permission-mode", "auto"], _pairs(doer["argv"]))
+        self.assertIn(["--effort", "low"], _pairs(doer["argv"]))
+        self.assertEqual(doer["cwd"], str(self.work))
+        self.assertEqual(checker["tool"], "codex")
+        self.assertIn(["-s", "read-only"], _pairs(checker["argv"]))
+        self.assertIn("model_reasoning_effort=medium", checker["argv"])
+
+        status = self.ok("status", "r1").splitlines()
+        self.assertEqual(status[0], "run r1 · pair · low · done · ceiling 300k")
+        self.assertRegex(status[1], r"^j1 claude worker@low done \d+$")
+        self.assertRegex(status[2], r"^j2 codex checker@medium done \d+$")
+        self.assertTrue(status[3].startswith("used "), status)
+
+        log = self.ok("log", "j1")
+        self.assertIn("hello written to hello.txt", log)
+        self.assertIn("raw output: ", log)
+        self.assertTrue(log.splitlines()[-1].endswith("logs/j1.log"), log)
+
+        self.assertEqual(self.ok("stop", "r1"), "run r1 stopped\n")
+        self.assertIn("· stopped ·", self.ok("status", "r1").splitlines()[0])
+
+    def test_progress_lines_come_before_the_final_line(self):
+        out = self.ok("run", "--mode", "pair", "write hello")
+        lines = out.splitlines()
+        self.assertIn("j1 claude worker@low started", lines)
+        self.assertLess(lines.index("j1 claude worker@low started"), len(lines) - 1)
+
+    def test_cap_stops_the_run_and_cap_raises_it(self):
+        out = self.trio("run", "--mode", "pair", "--cap", "1", "x")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        run_id = re.match(r"run (r\d+) · pair · low · ceiling 1$", out.stdout.splitlines()[0])[1]
+        stopped = [ln for ln in out.stdout.splitlines() if ln.startswith("stopped: ")]
+        self.assertEqual(len(stopped), 1, out.stdout)
+        self.assertIn(f"trio cap {run_id} ", stopped[0])
+        self.assertEqual(out.stdout.splitlines()[-1], stopped[0])
+
+        self.assertEqual(self.ok("cap", run_id, "500k"), f"run {run_id} · ceiling 500k\n")
+        self.assertIn("ceiling 500k", self.ok("status", run_id).splitlines()[0])
+
+    def test_manager_workers_and_cwd(self):
+        other = self.tmp / "elsewhere"
+        other.mkdir()
+        out = self.ok("run", "--mode", "pair", "--manager", "codex", "--workers", "agy,claude",
+                      "--cwd", str(other), "write hello")
+        self.assertTrue(out.splitlines()[-1].startswith("done · "), out)
+        self.assertEqual([c["tool"] for c in self.calls()], ["codex", "antigravity"])
+        self.assertEqual({c["cwd"] for c in self.calls()}, {str(other)})
+
+    def test_no_ceiling(self):
+        out = self.ok("run", "--mode", "pair", "--spend", "max", "write hello")
+        self.assertEqual(out.splitlines()[0], "run r1 · pair · max · ceiling none")
+
+    def test_unknown_mode(self):
+        self.assertIn("available:", self.fails("run", "--mode", "nope", "x"))
+        self.assertEqual(self.calls(), [])
+
+    def test_worker_cannot_run(self):
+        self.assertIn("workers cannot start", self.fails("run", "x", TRIO_DEPTH="1"))
+        self.assertEqual(self.calls(), [])
+
+    def test_bad_arguments(self):
+        self.assertIn("empty", self.fails("run", "  "))
+        self.assertIn("500k", self.fails("run", "--cap", "lots", "x"))
+        missing = self.tmp / "missing"
+        self.assertIn(str(missing), self.fails("run", "--cwd", str(missing), "x"))
+        self.assertIn("unknown tool", self.fails("run", "--workers", "gpt", "x"))
+        self.assertIn("spend", self.fails("run", "--spend", "lots", "x"))
+        usage = self.trio("run")
+        self.assertEqual(usage.returncode, 2)
+        self.assertNotIn("Traceback", usage.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.store().list_runs(), [])
+
+
+class InterruptTests(CliTestCase):
+    def interrupt(self, sig):
+        proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
+                                cwd=self.work, env=self.env(FAKE_DELAY="20"),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        self.addCleanup(_kill, proc)
+        lines = []
+
+        def read():
+            for line in iter(proc.stdout.readline, ""):
+                lines.append(line)
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        store = self.store()
+        self.assertTrue(wait_for(lambda: (store.get_job("j1") or {}).get("status") == "running",
+                                 TIMEOUT))
+        # Progress reaches a pipe while the run is still going.
+        self.assertTrue(wait_for(lambda: "j1 claude worker@low started\n" in lines, TIMEOUT))
+        proc.send_signal(sig)
+        self.assertEqual(proc.wait(timeout=TIMEOUT), 130)
+        reader.join(TIMEOUT)
+        self.assertEqual(proc.stderr.read(), "")
+        proc.stderr.close()
+        proc.stdout.close()
+        self.assertTrue(lines[-1].startswith("stopped: interrupted · used "), lines)
+        self.assertEqual(store.get_run("r1")["status"], "stopped")
+        self.assertEqual(store.get_job("j1")["status"], "cancelled")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_sigint_stops_the_run(self):
+        self.interrupt(signal.SIGINT)
+
+    def test_sigterm_stops_the_run(self):
+        self.interrupt(signal.SIGTERM)
+
+
+class InspectTests(CliTestCase):
+    def test_version(self):
+        self.assertEqual(self.ok("--version"), f"trio {__version__}\n")
+
+    def test_status_without_runs(self):
+        self.assertEqual(self.ok("status"), "no runs yet\n")
+
+    def test_status_shows_newest_five(self):
+        store = self.store()
+        for _ in range(6):
+            store.create_run(cwd=str(self.work), task="t", mode="lead", spend="low",
+                             ceiling=0)
+        headers = [ln for ln in self.ok("status").splitlines() if ln.startswith("run ")]
+        self.assertEqual(headers, [f"run r{n} · lead · low · active · ceiling none"
+                                   for n in (6, 5, 4, 3, 2)])
+
+    def test_unknown_ids(self):
+        self.assertEqual(self.fails("log", "j9"), "trio: no such job j9\n")
+        self.assertEqual(self.fails("status", "r9"), "trio: no such run r9\n")
+        self.assertEqual(self.fails("stop", "r9"), "trio: no such run r9\n")
+        self.assertEqual(self.fails("stop", "j9"), "trio: no such job j9\n")
+        message = self.fails("stop", "x1")
+        self.assertIn("run id such as r1", message)
+        self.assertIn("job id such as j1", message)
+        self.assertIn("500k", self.fails("cap", "r1", "lots"))
+
+    def test_log_of_a_failed_job_and_stop_job(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t")
+        store.create_job(run_id="r1", tool="codex", role="worker", tier="low",
+                         status="failed", error="tool exited 1")
+        out = self.ok("log", "j1").splitlines()
+        self.assertEqual(out[0], "job j1 failed: tool exited 1")
+        self.assertTrue(out[1].startswith("raw output: "))
+        self.assertEqual(self.ok("stop", "j1"), "job j1 failed\n")
+
+    def test_worker_cannot_cap_or_stop_but_can_look(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t", mode="pair", spend="low",
+                         ceiling=1000)
+        self.assertEqual(self.fails("cap", "r1", "2k", TRIO_DEPTH="1"),
+                         f"trio: {WORKER_CHANGE_REFUSAL}\n")
+        self.assertEqual(self.fails("stop", "r1", TRIO_DEPTH="1"),
+                         f"trio: {WORKER_CHANGE_REFUSAL}\n")
+        self.assertEqual(store.get_run("r1")["ceiling"], 1000)
+        self.assertEqual(store.get_run("r1")["status"], "active")
+        self.assertIn("run r1", self.ok("status", "r1", TRIO_DEPTH="1"))
+
+    def test_mcp_over_stdin(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "status", "arguments": {}}},
+        ]
+        out = self.trio("mcp", stdin="".join(json.dumps(m) + "\n" for m in messages))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        replies = [json.loads(line) for line in out.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2, 3])
+        self.assertTrue(all("result" in r for r in replies), replies)
+
+    def test_works_through_a_symlink_from_elsewhere(self):
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "trio").symlink_to(TRIO)
+        out = subprocess.run([str(bin_dir / "trio"), "--version"], cwd=self.tmp,
+                             env=self.env(PYTHONPATH=""), capture_output=True, text=True,
+                             timeout=TIMEOUT)
+        self.assertEqual((out.returncode, out.stdout, out.stderr),
+                         (0, f"trio {__version__}\n", ""))
+
+
+class InProcessTests(CliTestCase):
+    """setup and doctor arrive with the next task: only their wiring is checked here."""
+
+    def fake_setup_module(self):
+        module = types.SimpleNamespace(setup=mock.Mock(return_value=0),
+                                       doctor=mock.Mock(return_value=3))
+        patcher = mock.patch.dict(sys.modules, {"triolib.setup": module})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return module
+
+    def test_setup_and_doctor_wiring(self):
+        module = self.fake_setup_module()
+        self.assertEqual(main(["setup"]), 0)
+        self.assertEqual(main(["setup", "--remove"]), 0)
+        self.assertEqual(main(["doctor"]), 3)
+        first, second = module.setup.call_args_list
+        self.assertEqual(first.args, (REPO, Path.home()))
+        self.assertEqual((first.kwargs["remove"], second.kwargs["remove"]), (False, True))
+        self.assertIs(first.kwargs["out"], print)
+        self.assertEqual(module.doctor.call_args.args, (Path.home(),))
+        self.assertIs(module.doctor.call_args.kwargs["out"], print)
+
+    def test_worker_cannot_run_setup(self):
+        module = self.fake_setup_module()
+        os.environ["TRIO_DEPTH"] = "1"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(main(["setup"]), 2)
+        self.assertEqual(err.getvalue(), f"trio: {WORKER_CHANGE_REFUSAL}\n")
+        module.setup.assert_not_called()
+
+    def test_usage_errors_return_two(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(main([]), 2)
+            self.assertEqual(main(["frobnicate"]), 2)
+        self.assertIn("usage:", err.getvalue())
+
+
+def _pairs(argv):
+    return [argv[i:i + 2] for i in range(len(argv) - 1)]
+
+
+def _kill(proc):
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    for stream in (proc.stdout, proc.stderr):
+        if stream and not stream.closed:
+            stream.close()

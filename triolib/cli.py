@@ -1,0 +1,235 @@
+"""The `trio` command: start a team run from a terminal, and inspect or control runs."""
+import argparse
+import functools
+import os
+import signal
+import sys
+from pathlib import Path
+
+from . import __version__, paths
+from .config import DEFAULTS, ConfigError, fmt_tokens, load_config, parse_tokens
+from .context import worker_context
+from .engine import run_mode
+from .jobs import Jobs, TrioError, usage_line
+from .store import ACTIVE
+
+REPO = Path(__file__).resolve().parent.parent   # the folder holding the launcher
+INTERRUPT_WAIT_SECONDS = 10
+EXIT_DONE, EXIT_STOPPED, EXIT_ERROR, EXIT_INTERRUPTED = 0, 1, 2, 130
+
+say = functools.partial(print, flush=True)   # progress must reach a pipe as it happens
+
+
+def _ceiling(tokens) -> str:
+    return fmt_tokens(tokens) if tokens else "none"
+
+
+def _refuse_workers(depth: int, max_depth: int) -> None:
+    if depth >= max_depth:
+        raise TrioError(f"this agent is a trio worker (depth {depth}); "
+                        "workers cannot change runs or the installation")
+
+
+def _jobs() -> Jobs:
+    config = load_config()   # first, so a broken config leaves no stray store behind
+    return Jobs(config=config, depth=worker_context()["depth"])
+
+
+def _run_status(jobs: Jobs, run_id: str) -> dict:
+    return jobs.status(run_id)["runs"][0]
+
+
+# -- run
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def cmd_run(jobs: Jobs, args) -> int:
+    task = args.task.strip()
+    if not task:
+        raise TrioError("the task is empty; say what the team should do")
+    cap = None if args.cap is None else parse_tokens(args.cap)
+    workers = [w.strip() for w in args.workers.split(",") if w.strip()] if args.workers else None
+    cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
+    if not os.path.isdir(cwd):
+        raise TrioError(f"no such folder {cwd}")
+
+    run = jobs.start_run(args.mode, args.spend, cwd=cwd, task=task, manager=args.manager,
+                         workers=workers, cap=cap)
+    saved = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        say(f"run {run['id']} · {run['mode']} · {run['spend']} · "
+            f"ceiling {_ceiling(run['ceiling'])}")
+        result = run_mode(jobs, run, task, out=say)
+        if result["status"] == "done":
+            jobs.finish_run(run["id"])
+        else:
+            jobs.stop_run(run["id"])
+        if result["summary"]:
+            say(result["summary"])
+        usage = usage_line(_run_status(jobs, run["id"]))
+        if result["status"] == "done":
+            say(f"done · {usage}")
+            return EXIT_DONE
+        say(f"stopped: {result['reason']} · {usage}")
+        return EXIT_STOPPED
+    except KeyboardInterrupt:
+        for sig in saved:   # a second Ctrl-C must not cut the clean-up short
+            signal.signal(sig, signal.SIG_IGN)
+        _stop_interrupted(jobs, run["id"])
+        return EXIT_INTERRUPTED
+    except BaseException:
+        jobs.stop_run(run["id"])   # never leave jobs spending behind an unexpected error
+        raise
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+
+
+def _stop_interrupted(jobs: Jobs, run_id: str) -> None:
+    active = [j["id"] for j in jobs.store.list_jobs(run_id) if j["status"] in ACTIVE]
+    jobs.stop_run(run_id)
+    if active:
+        jobs.wait(active, timeout=INTERRUPT_WAIT_SECONDS)
+    say(f"stopped: interrupted · {usage_line(_run_status(jobs, run_id))}")
+
+
+# -- inspect and control
+
+
+def cmd_status(jobs: Jobs, args) -> int:
+    runs = jobs.status(args.run)["runs"]
+    if not runs:
+        print("no runs yet")
+    for run in runs:
+        print(f"run {run['id']} · {run['mode']} · {run['spend']} · {run['status']} · "
+              f"ceiling {_ceiling(run['ceiling'])}")
+        for job in run["jobs"]:
+            print(f"{job['id']} {job['tool']} {job['role']}@{job['tier']} {job['status']} "
+                  f"{fmt_tokens(job['counted'])}")
+        print(usage_line(run))
+    return EXIT_DONE
+
+
+def cmd_log(jobs: Jobs, args) -> int:
+    job = jobs.store.get_job(args.job)
+    if job is None:
+        raise TrioError(f"no such job {args.job}")
+    if job["result"]:
+        print(job["result"])
+    else:
+        print(f"job {job['id']} {job['status']}" + (f": {job['error']}" if job["error"] else ""))
+    print(f"raw output: {paths.log_path(job['id'])}")
+    return EXIT_DONE
+
+
+def cmd_stop(jobs: Jobs, args) -> int:
+    _refuse_workers(jobs.depth, jobs.config["max_depth"])
+    target = args.target
+    if target.startswith("r"):
+        print(f"run {jobs.stop_run(target)['id']} stopped")
+    elif target.startswith("j"):
+        job = jobs.cancel(target)
+        print(f"job {job['id']} {job['status']}")
+    else:
+        raise TrioError(f"cannot stop {target!r}: give a run id such as r1 "
+                        "or a job id such as j1")
+    return EXIT_DONE
+
+
+def cmd_cap(jobs: Jobs, args) -> int:
+    _refuse_workers(jobs.depth, jobs.config["max_depth"])
+    run = jobs.set_cap(args.run, parse_tokens(args.tokens))
+    print(f"run {run['id']} · ceiling {_ceiling(run['ceiling'])}")
+    return EXIT_DONE
+
+
+# -- commands that need no store
+
+
+def cmd_mcp(args) -> int:
+    from .mcp_server import serve
+    serve()
+    return EXIT_DONE
+
+
+def cmd_setup(args) -> int:
+    try:
+        max_depth = load_config()["max_depth"]
+    except ConfigError:   # setup may be what repairs the config
+        max_depth = DEFAULTS["max_depth"]
+    _refuse_workers(worker_context()["depth"], max_depth)
+    from .setup import setup
+    return setup(REPO, Path.home(), remove=args.remove, out=print)
+
+
+def cmd_doctor(args) -> int:
+    from .setup import doctor
+    return doctor(Path.home(), out=print)
+
+
+# -- parsing
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="trio", description="Hand work between claude, codex "
+                                "and antigravity under a spend dial.")
+    p.add_argument("--version", action="version", version=f"trio {__version__}")
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    run = sub.add_parser("run", help="run a team on a task until it is done")
+    run.add_argument("--mode", default="lead", help="team mode (default lead)")
+    run.add_argument("--spend", default="low", help="spend level (default low)")
+    run.add_argument("--cap", help="token ceiling for the run, e.g. 500k or 2M")
+    run.add_argument("--manager", help="tool that manages the team")
+    run.add_argument("--workers", help="comma-separated worker tools, e.g. codex,agy")
+    run.add_argument("--cwd", help="folder the tools work in (default: here)")
+    run.add_argument("task", help="what the team should do")
+    run.set_defaults(handler=cmd_run)
+
+    status = sub.add_parser("status", help="show a run, or the newest five")
+    status.add_argument("run", nargs="?")
+    status.set_defaults(handler=cmd_status)
+
+    log = sub.add_parser("log", help="show a job's answer")
+    log.add_argument("job")
+    log.set_defaults(handler=cmd_log)
+
+    stop = sub.add_parser("stop", help="stop a run (r…) or cancel a job (j…)")
+    stop.add_argument("target", metavar="RUN_OR_JOB")
+    stop.set_defaults(handler=cmd_stop)
+
+    cap = sub.add_parser("cap", help="set a run's token ceiling (0 for none)")
+    cap.add_argument("run")
+    cap.add_argument("tokens", help="e.g. 500k or 2M")
+    cap.set_defaults(handler=cmd_cap)
+
+    sub.add_parser("mcp", help="serve trio's tools over MCP on stdio") \
+        .set_defaults(plain=cmd_mcp)
+    setup = sub.add_parser("setup", help="install trio for the three tools")
+    setup.add_argument("--remove", action="store_true", help="undo the installation")
+    setup.set_defaults(plain=cmd_setup)
+    sub.add_parser("doctor", help="check the installation").set_defaults(plain=cmd_doctor)
+    return p
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as e:   # usage errors and --help/--version
+        return e.code if isinstance(e.code, int) else EXIT_ERROR
+    try:
+        if hasattr(args, "plain"):
+            return args.plain(args)
+        jobs = _jobs()
+        try:
+            return args.handler(jobs, args)
+        finally:
+            jobs.store.close()
+    except (TrioError, ConfigError) as e:
+        print(f"trio: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
