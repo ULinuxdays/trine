@@ -97,12 +97,24 @@ class SeatsTests(unittest.TestCase):
 
 
 class ReadmeTests(unittest.TestCase):
+    def test_approvals_paragraph(self):
+        text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+        self.assertIn(
+            "The first time, your tool may ask you to approve trio's tools; allow them. With "
+            "nobody there to ask (a headless session), Claude Code needs `--allowedTools`, "
+            "Codex needs `--approve-for-me`, and Antigravity needs allow rules in its own "
+            "settings: it names the rule when it refuses, for example `mcp(trio/team_start)`.",
+            " ".join(text.split()))
+        start = text.index("The first time, your tool")
+        for line in text[start:].split("\n\n")[0].splitlines():
+            self.assertLess(len(line), 100, line)
+
     def test_checker_seat_sentence(self):
         text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
         want = ("When you don't name the workers, Codex takes the checker's seat in `relay` "
                 "and `pair` if it is on the team: its read-only sandbox can still run tests.")
         self.assertIn(want, " ".join(text.split()))
-        self.assertLess(len(text.splitlines()), 100)
+        self.assertLess(len(text.splitlines()), 110)
 
 
 class RunFieldsTests(TrioTestCase):
@@ -187,6 +199,21 @@ class BriefTests(TrioTestCase):
         text = brief(RUN, "checker", "t", 0, [], read_only=True)
         self.assertIn(self.READ_ONLY + "\nDo not call trio's tools", text)
         self.assertEqual(text, brief(RUN, "checker", "t", 0, [], read_only=True, tool_note=""))
+
+    STRUCTURED_LAST = ('Your final message must be only the JSON object asked for: add no '
+                       '"NOTES FOR TEAMMATES:" section.')
+
+    def test_structured_brief_does_not_ask_for_notes(self):
+        text = brief(RUN, "checker", "t", 0, [], read_only=True, structured=True)
+        self.assertEqual(text.split("\n\n")[-1], self.STRUCTURED_LAST)
+        self.assertEqual(text.count("NOTES FOR TEAMMATES:"), 1)
+        self.assertNotIn("holding anything the others need", text)
+
+    def test_plain_brief_is_unchanged_by_structured_false(self):
+        plain = brief(RUN, "worker", "t", 0, [])
+        self.assertEqual(plain, brief(RUN, "worker", "t", 0, [], structured=False))
+        self.assertTrue(plain.endswith('holding anything the others need.'))
+        self.assertNotIn("only the JSON object", plain)
 
     def test_board_not_shown(self):
         text = brief(RUN, "worker", "t", 0, None)

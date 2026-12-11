@@ -152,6 +152,12 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(msg["sender"], "codex:j1")
         self.assertEqual(msg["body"], "use port 8080")
 
+    def test_a_schema_job_posts_no_notes(self):
+        self.replies({"match": "", "text": "{}\nNOTES FOR TEAMMATES:\nuse port 8080"})
+        j = self.job(tool="codex", schema={"type": "object"})
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(self.store.messages(self.run_row["id"]), [])
+
     def test_board_gets_nothing_without_notes(self):
         for text in ("word " * 200, "all good\nNOTES FOR TEAMMATES: none"):
             self.replies({"match": "", "text": text})

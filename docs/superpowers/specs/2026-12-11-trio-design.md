@@ -120,6 +120,14 @@ Consequences for the build:
   a person to approve trio's tools. A headless Claude session acting as the
   manager did ask the other two a question through trio and report the usage
   line.
+- **Managers without a person:** a headless Claude Code session drives trio
+  when started with `--allowedTools` naming trio's tools, and a headless Codex
+  session when started with `--approve-for-me` (its automatic review approved
+  every trio call). A headless Antigravity session cannot: nobody is there to
+  approve `mcp(trio/team_start)`, and the turn ends with no answer. In an
+  interactive session each tool asks the person instead.
+- **Codex probes the server** with `resources/list` (its `list_mcp_resources`
+  tool); trio answers with an empty list.
 
 ## Approaches considered
 
@@ -296,8 +304,8 @@ restriction on `delegate`.
 - A `trio run` that stops at its ceiling cannot be continued: start it again
   with a higher `--cap`. `trio cap` is for a run an agent inside a tool is
   still driving.
-- A run driven from inside a tool stays `active` in `trio status` after the
-  agent is done.
+- A run driven from inside a tool is never marked done: `trio status` shows it
+  `idle` once its jobs have finished.
 
 ### How it gets made
 

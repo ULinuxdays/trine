@@ -133,7 +133,29 @@ class FakeToolTests(TrioTestCase):
         self.assert_refused(self.agy(FAKE_DENY="always:mcp"), "mcp")
         self.assert_refused(self.agy("--conversation", "x", FAKE_DENY="always:mcp"), "mcp")
 
+    def mcp(self, tool, *args, **env):
+        return subprocess.run([str(FAKES / BINS[tool]), "mcp", *args], capture_output=True,
+                              text=True, timeout=10, env={**os.environ, **env}).stdout
+
+    def test_mcp_list_prints_the_registered_command_in_the_tools_format(self):
+        launcher = "/home/u/trio/trio"
+        claude = json.dumps({"type": "stdio", "command": launcher, "args": ["mcp"],
+                             "env": {"TRIO_CALLER": "claude"}})
+        self.mcp("claude", "add-json", "--scope", "user", "trio", claude)
+        self.mcp("codex", "add", "trio", "--env", "TRIO_CALLER=codex", "--", launcher, "mcp")
+        self.mcp("antigravity", "add", "--env", "TRIO_CALLER=antigravity", "trio", launcher, "mcp")
+        listed = {t: self.mcp(t, "list", FAKE_MCP_LIST="1") for t in BINS}
+        self.assertEqual(listed["claude"], f"trio: {launcher} mcp - ✓ Connected\n")
+        self.assertEqual(listed["codex"],
+                         f"trio  {launcher}  mcp   TRIO_CALLER=*****  -    enabled  Unsupported\n")
+        self.assertEqual(listed["antigravity"], f"trio  stdio  enabled  {launcher} mcp\n")
+        for tool in BINS:
+            self.mcp(tool, "remove", "trio")
+        self.assertEqual([self.mcp(t, "list", FAKE_MCP_LIST="1") for t in BINS], ["", "", ""])
+        self.assertEqual(self.mcp("codex", "list"), "")
+
     def test_management_commands(self):
+        self.fake_log.unlink(missing_ok=True)
         for args in (["mcp", "list"], ["--version"], ["auth"], ["login"], ["usage"]):
             out = subprocess.run([str(FAKES / "agy")] + args, capture_output=True, text=True,
                                  env={**os.environ, "FAKE_MCP_LIST": "1"}, timeout=10)

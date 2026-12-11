@@ -493,7 +493,41 @@ class RunControlTests(JobsTestCase):
             self.jobs.stop_run("r9")
 
 
+class StructuredBriefTests(JobsTestCase):
+    def test_a_schema_job_is_not_asked_for_notes(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a", schema={"type": "object"})
+        self.jobs.start("r1", "codex", "b")
+        schema_prompt, plain_prompt = (self.store.get_job(j)["prompt"] for j in ("j1", "j2"))
+        self.assertTrue(schema_prompt.endswith(
+            'Your final message must be only the JSON object asked for: add no '
+            '"NOTES FOR TEAMMATES:" section.'))
+        self.assertEqual(schema_prompt.count("NOTES FOR TEAMMATES:"), 1)
+        self.assertTrue(plain_prompt.endswith("holding anything the others need."))
+
+
 class StatusTests(JobsTestCase):
+    def test_idle_is_shown_for_an_active_run_without_live_jobs(self):
+        self.jobs.start_run("lead")
+        self.jobs.start_run("lead")
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", status="running")
+        self.jobs.start("r2", "codex", "a")
+        self.finish("j2")
+        shown = {r["id"]: r["status"] for r in self.jobs.status()["runs"]}
+        self.assertEqual(shown, {"r3": "idle", "r2": "idle", "r1": "active"})
+        self.assertEqual(self.store.get_run("r2")["status"], "active")   # stored: unchanged
+        self.jobs.finish_run("r3")
+        self.assertEqual(self.jobs.status("r3")["runs"][0]["status"], "done")
+        self.jobs.stop_run("r1")
+        self.assertEqual(self.jobs.status("r1")["runs"][0]["status"], "stopped")
+
+    def test_a_queued_job_keeps_the_run_active(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a")
+        self.assertEqual(self.jobs.status("r1")["runs"][0]["status"], "active")
+
     def test_status_shape(self):
         self.jobs.start_run("lead")
         self.jobs.start("r1", "codex", "a", schema={"type": "object"})

@@ -7,6 +7,7 @@ is one line of output, never a traceback.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -245,6 +246,16 @@ def _remove(repo: Path, home: Path, out) -> int:
     return 0 if ok else 1
 
 
+def _current_registration(listing: str) -> bool:
+    """True when a line of `mcp list` runs this repo's launcher, not through an interpreter."""
+    launcher = re.compile(re.escape(str(REPO / "trio")) + r"(?![\w./-])")
+    for line in listing.splitlines():
+        found = launcher.search(line)
+        if found and not any("python" in word.lower() for word in line[:found.start()].split()):
+            return True
+    return False
+
+
 def doctor(home: Path, out=print) -> int:
     path = config_path()
     out(f"config: {path}" + ("" if path.exists() else " (not written yet; defaults in use)"))
@@ -276,6 +287,8 @@ def doctor(home: Path, out=print) -> int:
         done, text = _run([b, "mcp", "list"])
         if done and "trio" not in text:
             done, text = False, "run trio setup"
+        elif done and not _current_registration(text):
+            done, text = False, "registered with another command; run trio setup"
         check(tool, "trio registered", done, "" if done else text)
         skill = skill_dirs(home)[tool] / "SKILL.md"
         if not skill.is_file():

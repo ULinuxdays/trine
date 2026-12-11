@@ -20,6 +20,13 @@ FOLLOW_UP = "Follow-up from the agent that briefed you:\n"
 _STATUS_HIDDEN = ("prompt", "result", "structured", "schema", "session_total")
 
 
+def shown_status(run: dict, jobs: list) -> str:
+    """What `trio status` and the MCP status tool show: an active run with no live job is idle."""
+    if run["status"] == "active" and not any(j["status"] in ACTIVE for j in jobs):
+        return "idle"
+    return run["status"]
+
+
 class TrioError(Exception):
     pass
 
@@ -122,7 +129,8 @@ class Jobs:
             shown = self.store.messages(run_id, limit=BOARD_LINES) if board else None
             return dict(tool=tool, role=role, tier=chosen, read_only=ro, schema=schema,
                         prompt=team.brief(run, role, task, cap, shown, read_only=ro,
-                                          tool_note=get_adapter(tool).read_only_note))
+                                          tool_note=get_adapter(tool).read_only_note,
+                                          structured=schema is not None))
 
         job = self._launch(run_id, task, fields)
         if note:
@@ -279,6 +287,7 @@ class Jobs:
             entry["counted"] = self.counted(job)
             entries.append(entry)
         remaining = max(0, run["ceiling"] - used) if run["ceiling"] else None
+        run = dict(run, status=shown_status(run, jobs))
         return dict(run, used=used, remaining=remaining, by_tool=by_tool, jobs=entries)
 
     # -- helpers

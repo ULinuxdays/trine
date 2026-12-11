@@ -137,11 +137,14 @@ class _Engine:
         v = job.get("structured")
         if not isinstance(v, dict) or not isinstance(v.get("ok"), bool):
             raise _Stop("checker returned no verdict")
-        issues = [str(i) for i in as_list(v.get("issues"))]
+        issues = [" ".join(answer_without_notes(str(i)).split()) for i in as_list(v.get("issues"))]
+        issues = [i for i in issues if i]
         if v["ok"]:
             said = "ok"
         elif issues:
-            said = f"{len(issues)} issue(s): {'; '.join(issues)[:200]}"
+            text = "; ".join(issues)
+            text = text if len(text) <= 200 else text[:199] + "…"
+            said = f"{len(issues)} issue(s): {text}"
         else:
             said = "not ok (no issues listed)"
         self.out(f"{job['id']} verdict: {said}")

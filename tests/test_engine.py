@@ -595,7 +595,38 @@ class TerminalOutputTests(unittest.TestCase):
         _, _, lines = go("pair", [job("v"), job("", structured={
             "ok": False, "issues": ["x" * 150, "y" * 150]})], rounds=0)
         [line] = [x for x in lines if "verdict" in x]
-        self.assertEqual(line, "j2 verdict: 2 issue(s): " + ("x" * 150 + "; " + "y" * 150)[:200])
+        text = ("x" * 150 + "; " + "y" * 150)[:199] + "…"
+        self.assertEqual(line, "j2 verdict: 2 issue(s): " + text)
+        self.assertEqual(len(text), 200)
+
+    def test_a_500_character_issue_is_cut_to_200_with_an_ellipsis(self):
+        _, _, lines = go("pair", [job("v"), job("", structured={
+            "ok": False, "issues": ["z" * 500]})], rounds=0)
+        [line] = [x for x in lines if "verdict" in x]
+        prefix = "j2 verdict: 1 issue(s): "
+        self.assertEqual(line[len(prefix):], "z" * 199 + "…")
+
+    def test_issue_with_notes_is_cleaned_everywhere(self):
+        messy = {"ok": False, "issues": ["Too long.\n\nNOTES FOR TEAMMATES:\nKeep it short"]}
+        fake, r, lines = go("pair", [job("v"), job("", structured=messy), job("v2"),
+                                     job("", structured=OK)])
+        self.assertIn("j2 verdict: 1 issue(s): Too long.", lines)
+        self.assertIn("- Too long.", fake.calls[2]["text"])
+        self.assertNotIn("NOTES FOR TEAMMATES", fake.calls[2]["text"])
+        _, r, _ = go("pair", [job("v"), job("", structured=messy)], rounds=0)
+        self.assertTrue(r["summary"].endswith("Unresolved: Too long."), r["summary"])
+
+    def test_issue_whitespace_is_collapsed_and_blank_issues_dropped(self):
+        _, _, lines = go("pair", [job("v"), job("", structured={
+            "ok": False, "issues": ["  a \n\t b  ", "", "   \n", "c"]})], rounds=0)
+        self.assertIn("j2 verdict: 2 issue(s): a b; c", lines)
+
+    def test_no_issue_left_is_not_ok_with_no_issues_listed(self):
+        for issues in (["", "  ", "\n"], ["NOTES FOR TEAMMATES:\nx"], []):
+            _, r, lines = go("pair", [job("v"), job("", structured={
+                "ok": False, "issues": issues})], rounds=0)
+            self.assertIn("j2 verdict: not ok (no issues listed)", lines, issues)
+            self.assertTrue(r["summary"].endswith(NO_ISSUES), r["summary"])
 
     def test_every_check_reports(self):
         _, r, lines = go("relay", [job("P"), job("b1"), job("", structured=BAD), job(NOTED),

@@ -2,7 +2,10 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 from helpers import TrioTestCase
 from lookalike import LookAlikes
@@ -15,6 +18,7 @@ from triolib.store import Store
 WORKER_REFUSAL = ("this agent is a trio worker (depth 1); trio's tools are not available to "
                   "workers. Put anything your teammates need under \"NOTES FOR TEAMMATES:\" at "
                   "the end of your answer.")
+REPO = Path(__file__).resolve().parent.parent
 NAMES = {"team_start", "delegate", "wait", "reply", "board_post", "board_read", "status",
          "cancel"}
 
@@ -94,6 +98,17 @@ class ProtocolTests(McpTestCase):
         reply = handle({"jsonrpc": "2.0", "id": 1, "method": "nope"}, self.jobs, self.ctx)
         self.assertEqual(reply["error"]["code"], -32601)
         self.assertEqual(reply["id"], 1)
+
+    def test_capability_probes_get_empty_lists(self):
+        want = {"resources/list": {"resources": []},
+                "resources/templates/list": {"resourceTemplates": []},
+                "prompts/list": {"prompts": []}}
+        worker = self.make(depth=1)
+        for method, result in want.items():
+            self.assertEqual(self.request(method)["result"], result, method)
+            self.assertEqual(self.request(method, jobs=worker, ctx={**self.ctx, "depth": 1})
+                             ["result"], result, method)
+        self.assertEqual(self.request("resources/read")["error"]["code"], -32601)
 
     def test_ping(self):
         self.assertEqual(self.request("ping")["result"], {})
@@ -278,6 +293,20 @@ class DelegateWaitTests(McpTestCase):
         self.assertEqual(out["board"], [{"id": 1, "sender": "user", "to": None,
                                          "body": "hello"}])
 
+    def test_wait_returns_answers_without_their_notes(self):
+        self.run_and_job()
+        self.store.update_job("j1", status="done",
+                              result="Four\n\nNOTES FOR TEAMMATES:\nNone.")
+        out = json.loads(self.ok("wait", {"jobs": ["j1"]}))
+        self.assertEqual(out["jobs"][0]["text"], "Four")
+        self.assertIn("NOTES FOR TEAMMATES:", self.store.get_job("j1")["result"])
+
+    def test_wait_leaves_out_text_when_only_notes_remain(self):
+        self.run_and_job()
+        self.store.update_job("j1", status="done", result="NOTES FOR TEAMMATES:\nuse port 9")
+        out = json.loads(self.ok("wait", {"jobs": ["j1"]}))
+        self.assertNotIn("text", out["jobs"][0])
+
     def test_wait_short_answer_structured_error_and_board(self):
         self.run_and_job()
         self.store.update_job("j1", status="failed", result="short", structured={"a": 1},
@@ -430,6 +459,16 @@ class StatusTests(McpTestCase):
         self.assertEqual(one[-1], "r1: used 0 of 300k")
         self.assertIn("r9", self.refused("status", {"run": "r9"}))
 
+    def test_status_shows_idle(self):
+        self.ok("team_start", {"mode": "lead"})
+        self.ok("team_start", {"mode": "lead"})
+        self.ok("delegate", {"run": "r1", "tool": "claude", "task": "x", "role": "worker"})
+        self.store.update_job("j1", status="running")
+        shown = {r["id"]: r["status"]
+                 for r in json.loads(self.ok("status").split("\n")[0])["runs"]}
+        self.assertEqual(shown, {"r2": "idle", "r1": "active"})
+        self.assertEqual(self.store.get_run("r2")["status"], "active")
+
 
 class FailureTests(McpTestCase):
     def test_internal_error_does_not_escape(self):
@@ -523,6 +562,26 @@ class ServeTests(McpTestCase):
         self.assertEqual(replies[1]["result"], {"tools": []})
         self.assertEqual(replies[2]["result"]["content"][0]["text"], WORKER_REFUSAL)
         self.assertNotIn("Traceback", err.getvalue())
+
+    def test_worker_found_only_by_ancestry_with_an_unusable_state_folder(self):
+        state = self.tmp / "state-file"
+        state.write_text("not a folder")
+        msgs = [{"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "status", "arguments": {}}}]
+        inner = "from triolib.mcp_server import serve; serve()"
+        outer = ("import subprocess, sys; "
+                 f"sys.exit(subprocess.run([sys.executable, '-c', {inner!r}]).returncode)")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TRIO_")}
+        env.update(TRIO_HOME=str(state), PYTHONPATH=str(REPO))
+        out = subprocess.run([sys.executable, "-c", outer, "triolib.runner", "j1"], env=env,
+                             input="".join(json.dumps(m) + "\n" for m in msgs),
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        replies = [json.loads(line) for line in out.stdout.splitlines()]
+        self.assertEqual(replies[0]["result"], {"tools": []})
+        self.assertEqual(replies[1]["result"]["content"][0]["text"], WORKER_REFUSAL)
+        self.assertNotIn("Traceback", out.stderr)
 
     def test_broken_config_worker_uses_default_max_depth(self):
         self.config_file.write_text("wait_seconds = -1\n")

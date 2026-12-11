@@ -44,7 +44,10 @@ Say it in plain words, for example:
 The agent you are talking to becomes the manager. It starts a run, hands jobs to the
 other tools, reviews their work, and ends by telling you the run's usage.
 
-The first time, your tool may ask you to approve trio's tools; allow them.
+The first time, your tool may ask you to approve trio's tools; allow them. With nobody there
+to ask (a headless session), Claude Code needs `--allowedTools`, Codex needs
+`--approve-for-me`, and Antigravity needs allow rules in its own settings: it names the rule
+when it refuses, for example `mcp(trio/team_start)`.
 
 ## Modes
 
@@ -85,7 +88,8 @@ The ceiling counts fresh input plus output tokens. Edit the levels in the config
   under `permissions.allow`.
 - A `trio run` that stops at its ceiling cannot be continued: start it again with a higher
   `--cap`. `trio cap` is for a run an agent inside a tool is still driving.
-- A run driven from inside a tool stays `active` in `trio status` after the agent is done.
+- A run driven from inside a tool is never marked done: `trio status` shows it `idle` once
+  its jobs have finished.
 - Workers are kept from starting teams by their environment and their place in the process
   tree; a worker that detaches itself from both is not caught.
 

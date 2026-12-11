@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 from fake_env import isolate_fake_env
@@ -397,6 +398,60 @@ class DoctorTests(SetupTestCase):
         self.assertTrue(any(os.environ["TRIO_HOME"] in line for line in info))
         self.assertTrue(any(str(self.link()) in line and "this repo" in line for line in info))
 
+    def register(self, tool, *words):
+        """Register `words` as trio's command in the fake tool, as the tool's own `mcp add`."""
+        t = str(FAKES / {"antigravity": "agy"}.get(tool, tool))
+        launcher, *rest = words
+        if tool == "claude":
+            payload = json.dumps({"type": "stdio", "command": launcher, "args": rest})
+            argv = ["add-json", "--scope", "user", "trio", payload]
+        elif tool == "codex":
+            argv = ["add", "trio", "--env", "TRIO_CALLER=codex", "--", launcher, *rest]
+        else:
+            argv = ["add", "--env", "TRIO_CALLER=antigravity", "trio", launcher, *rest]
+        subprocess.run([t, "mcp", *argv], check=True, capture_output=True, timeout=10)
+
+    def test_setup_registers_the_launcher_the_fakes_then_list(self):
+        self.assertEqual(self.setup(), 0, self.lines)
+        for tool in TOOL_ORDER:
+            t = str(FAKES / {"antigravity": "agy"}.get(tool, tool))
+            out = subprocess.run([t, "mcp", "list"], capture_output=True, text=True,
+                                 env={**os.environ, "FAKE_MCP_LIST": "1"}, timeout=10).stdout
+            self.assertIn(str(REPO / "trio"), out, tool)
+
+    def test_stale_registrations_fail_the_check(self):
+        launcher = str(REPO / "trio")
+        for words in (("/usr/bin/python3", launcher, "mcp"),
+                      ("/other/trio/trio", "mcp"),
+                      ("python3.11", launcher, "mcp")):
+            self.assertEqual(self.setup(), 0, self.lines)
+            for tool in TOOL_ORDER:
+                self.register(tool, *words)
+            os.environ["FAKE_MCP_LIST"] = "1"
+            self.assertEqual(self.doctor(), 1, words)
+            for tool in TOOL_ORDER:
+                self.assertIn(f"✗ {tool} trio registered: registered with another command; "
+                              "run trio setup", self.lines, (tool, words))
+            self.assertEqual(len(self.crosses()), 3, self.lines)
+
+    def test_current_registration_passes_in_each_format(self):
+        for tool in TOOL_ORDER:
+            self.register(tool, str(REPO / "trio"), "mcp")
+        os.environ["FAKE_MCP_LIST"] = "1"
+        self.assertEqual(self.doctor(), 1)   # skills are missing, registration is not
+        self.assertEqual([line for line in self.crosses() if "registered" in line], [])
+        self.assertEqual(len([x for x in self.ticks() if "trio registered" in x]), 3)
+
+    def test_one_current_line_among_stale_ones_is_enough(self):
+        os.environ["FAKE_MCP_LIST"] = f"trio: /other/trio/trio mcp - ok\ntrio: {REPO / 'trio'} mcp - ok"
+        self.doctor()
+        self.assertIn("✓ claude trio registered", [re.sub(r":.*", "", x) for x in self.lines])
+
+    def test_not_listed_keeps_the_old_detail(self):
+        os.environ["FAKE_MCP_LIST"] = "something else"
+        self.doctor()
+        self.assertIn("✗ claude trio registered: run trio setup", self.lines)
+
     def test_out_of_date_skill_copy(self):
         self.assertEqual(self.setup(), 0, self.lines)
         os.environ["FAKE_MCP_LIST"] = "1"
@@ -528,7 +583,7 @@ class SkillTests(SetupTestCase):
 class ReadmeTests(SetupTestCase):
     def test_readme(self):
         text = (REPO / "README.md").read_text()
-        self.assertLess(len(text.splitlines()), 100)
+        self.assertLess(len(text.splitlines()), 110)
         for word in ("./trio setup", "trio doctor", "trio setup --remove", "trio run",
                      "trio status", "trio log", "trio stop", "trio cap"):
             self.assertIn(word, text)
@@ -554,7 +609,11 @@ class ReadmeTests(SetupTestCase):
                 "`trio run` exits 0 when done, 3 when done with review issues left unresolved, "
                 "1 when stopped or failed, 2 when trio refuses the command (bad usage, an unknown run "
                 "or tool, a missing program), 130 when interrupted.",
-                "The first time, your tool may ask you to approve trio's tools; allow them."):
+                "The first time, your tool may ask you to approve trio's tools; allow them. With "
+                "nobody there to ask (a headless session), Claude Code needs `--allowedTools`, "
+                "Codex needs `--approve-for-me`, and Antigravity needs allow rules in its own "
+                "settings: it names the rule when it refuses, for example "
+                "`mcp(trio/team_start)`."):
             self.assertIn(line, flat)
         self.assertIn("trio cap r7 2M         # raise the ceiling of a run an agent is still "
                       "driving (0 for none)", text)
@@ -562,8 +621,8 @@ class ReadmeTests(SetupTestCase):
                 "- A `trio run` that stops at its ceiling cannot be continued: start it again "
                 "with a higher `--cap`. `trio cap` is for a run an agent inside a tool is still "
                 "driving.",
-                "- A run driven from inside a tool stays `active` in `trio status` after the "
-                "agent is done.",
+                "- A run driven from inside a tool is never marked done: `trio status` shows it "
+                "`idle` once its jobs have finished.",
                 "- Workers are kept from starting teams by their environment and their place in "
                 "the process tree; a worker that detaches itself from both is not caught."):
             self.assertIn(line, limits)
@@ -583,5 +642,14 @@ class DesignDocTests(SetupTestCase):
                 "so nothing in the working folder or in `PYTHONPATH` can be imported by trio. "
                 "The tools still get the person's own `PYTHONPATH`.",
                 "A `trio run` that stops at its ceiling cannot be continued",
-                "stays `active` in `trio status` after the agent is done"):
+                "- A run driven from inside a tool is never marked done: `trio status` shows it "
+                "`idle` once its jobs have finished.",
+                "- **Managers without a person:** a headless Claude Code session drives trio when "
+                "started with `--allowedTools` naming trio's tools, and a headless Codex session "
+                "when started with `--approve-for-me` (its automatic review approved every trio "
+                "call). A headless Antigravity session cannot: nobody is there to approve "
+                "`mcp(trio/team_start)`, and the turn ends with no answer. In an interactive "
+                "session each tool asks the person instead.",
+                "- **Codex probes the server** with `resources/list` (its `list_mcp_resources` "
+                "tool); trio answers with an empty list."):
             self.assertIn(line, flat)

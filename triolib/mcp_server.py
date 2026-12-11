@@ -16,10 +16,14 @@ from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens
 from .context import runner_ancestors, worker_context
 from .jobs import Jobs, TrioError, usage_line
 from .paths import StateError
-from .runner import NOTES_MARKER, claimed_depth
+from .runner import NOTES_MARKER, answer_without_notes, claimed_depth
 from .store import ACTIVE
 from .team import role_sheet
 
+# Capability probes (Codex sends resources/list): answered with nothing to offer, at any depth.
+EMPTY_LISTS = {"resources/list": {"resources": []},
+               "resources/templates/list": {"resourceTemplates": []},
+               "prompts/list": {"prompts": []}}
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 RESULT_LIMIT = 12000
 BOARD_LIMIT = 4000
@@ -228,8 +232,8 @@ def wait(jobs, ctx, a):
     for job in done:
         entry = {"job": job["id"], "tool": job["tool"], "status": job["status"],
                  "tier": job["tier"], "used": jobs.counted(job)}
-        if job["result"]:
-            text = job["result"]
+        text = answer_without_notes(job["result"] or "")
+        if text.strip():
             if len(text) > RESULT_LIMIT:
                 text = text[:RESULT_LIMIT] + f"… (truncated; full answer: trio log {job['id']})"
             entry["text"] = text
@@ -324,6 +328,8 @@ def handle(msg, jobs, ctx: dict) -> "dict | None":
         result = {}
     elif method == "tools/list":
         result = {"tools": [] if _is_worker(jobs, ctx) else TOOLS}
+    elif method in EMPTY_LISTS:
+        result = EMPTY_LISTS[method]
     elif method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return _error(msg_id, INVALID_PARAMS, "tools/call needs params with a string 'name'")

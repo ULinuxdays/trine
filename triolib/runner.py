@@ -329,7 +329,7 @@ class _Job:
             # A turn that reported nothing, or never ran, leaves the session's total where it was.
             ended_with = self.total() if ran and self.total() != Usage() else self.base
             fields["session_total"] = ended_with
-        notes = notes_from(text)
+        notes = "" if self.job["schema"] is not None else notes_from(text)
         if notes:
             self.store.post(self.job["run_id"], f"{self.tool}:{self.id}", notes)
         self.store.update_job(self.id, **fields)

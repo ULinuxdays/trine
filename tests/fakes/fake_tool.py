@@ -146,6 +146,58 @@ EVENTS = {"claude": claude_events, "codex": codex_events,
           "antigravity": antigravity_events}
 
 
+def registered_file(tool):
+    log = os.environ.get("FAKE_LOG")
+    return f"{log}.mcp-{tool}" if log else None
+
+
+def registration(tool, args):
+    """The command line an `mcp add` / `add-json` call registers, as a list of words."""
+    if args[0] == "add-json":
+        spec = json.loads(args[-1])
+        return [spec["command"], *spec.get("args", [])]
+    rest = args[1:]
+    if tool == "codex":
+        return rest[rest.index("--") + 1:]
+    while rest[0] == "--env":   # antigravity: add --env K=V <name> <command> <args...>
+        rest = rest[2:]
+    return rest[1:]
+
+
+def listing(tool, words):
+    """How the real tool's `mcp list` shows trio registered with `words`."""
+    command = " ".join(words)
+    if tool == "claude":
+        return f"trio: {command} - ✓ Connected"
+    if tool == "codex":
+        return f"trio  {words[0]}  {' '.join(words[1:])}   TRIO_CALLER=*****  -    enabled  Unsupported"
+    return f"trio  stdio  enabled  {command}"
+
+
+def mcp(tool, args):
+    """`mcp add` and `mcp remove` keep the registration beside FAKE_LOG; `mcp list` prints it
+    when FAKE_MCP_LIST is set: that value itself when it is not "1"; "trio" when nothing was
+    registered through the fake; nothing after a remove."""
+    path = registered_file(tool)
+    if args and args[0] in ("add", "add-json") and path:
+        with open(path, "w") as f:
+            json.dump(registration(tool, args), f)
+    elif args and args[0] == "remove" and path:
+        with open(path, "w") as f:
+            json.dump(None, f)
+    elif args and args[0] == "list" and os.environ.get("FAKE_MCP_LIST"):
+        shown = os.environ["FAKE_MCP_LIST"]
+        if shown != "1":
+            print(shown)
+        elif not path or not os.path.exists(path):
+            print("trio")
+        else:
+            with open(path) as f:
+                words = json.load(f)
+            if words:
+                print(listing(tool, words))
+
+
 def main(tool, args):
     log_call(tool, args)
     if os.environ.get("FAKE_STDERR"):
@@ -153,7 +205,9 @@ def main(tool, args):
         sys.stderr.flush()
 
     if args and args[0] in MANAGEMENT:
-        if os.environ.get("FAKE_MCP_LIST"):
+        if args[0] == "mcp":
+            mcp(tool, args[1:])
+        elif os.environ.get("FAKE_MCP_LIST"):
             print("trio")
         return int(os.environ.get("FAKE_EXIT") or 0)
 

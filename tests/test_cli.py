@@ -116,6 +116,14 @@ class CliTestCase(TrioTestCase):
 
 
 class RunTests(CliTestCase):
+    def test_status_shows_idle_for_an_active_run_without_live_jobs(self):
+        self.store().create_run(cwd=str(self.tmp), task="t")
+        self.assertEqual(self.ok("status", "r1").splitlines()[0].split(" · ")[3], "idle")
+        self.assertEqual(self.ok("status").splitlines()[0].split(" · ")[3], "idle")
+        self.assertEqual(self.store().get_run("r1")["status"], "active")
+        self.ok("stop", "r1")
+        self.assertEqual(self.ok("status", "r1").splitlines()[0].split(" · ")[3], "stopped")
+
     def test_pair_run_then_status_log_and_stop(self):
         out = self.trio("run", "--mode", "pair", "--spend", "low", "write hello")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -549,7 +557,7 @@ class InspectTests(CliTestCase):
             store.create_run(cwd=str(self.work), task="t", mode="lead", spend="low",
                              ceiling=0)
         headers = [ln for ln in self.ok("status").splitlines() if ln.startswith("run ")]
-        self.assertEqual(headers, [f"run r{n} · lead · low · active · ceiling none"
+        self.assertEqual(headers, [f"run r{n} · lead · low · idle · ceiling none"
                                    for n in (6, 5, 4, 3, 2)])
 
     def test_unknown_ids(self):
