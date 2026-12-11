@@ -1,6 +1,7 @@
 """Step engine for `trio run`: steps through a flow when no agent is in charge."""
 from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens
 from .jobs import TrioError
+from .runner import answer_without_notes
 
 EMBED_BUDGET = 60000   # bytes of answers embedded in one prompt
 PIECE_LIMIT = 20000    # bytes for one embedded answer
@@ -117,12 +118,14 @@ class _Engine:
     def one(self, starter, allow_cap=False) -> dict:
         return self.group([starter], allow_cap)[0]
 
-    @staticmethod
-    def verdict(job) -> dict:
+    def verdict(self, job) -> dict:
         v = job.get("structured")
         if not isinstance(v, dict) or not isinstance(v.get("ok"), bool):
             raise _Stop("checker returned no verdict")
-        return {"ok": v["ok"], "issues": [str(i) for i in as_list(v.get("issues"))]}
+        issues = [str(i) for i in as_list(v.get("issues"))]
+        said = "ok" if v["ok"] else f"{len(issues)} issue(s): {'; '.join(issues)[:200]}"
+        self.out(f"{job['id']} verdict: {said}")
+        return {"ok": v["ok"], "issues": issues}
 
     # -- pair and relay
 
@@ -137,7 +140,7 @@ class _Engine:
         plan = self.one(lambda: self.start(
             m, f"Write a plan for this task. Do not edit any files.\n\nThe task:\n{self.task}",
             role="manager"))
-        self.best = plan["result"] or ""
+        self.best = answer_without_notes(plan["result"] or "")
         builder = self.one(lambda: self.start(
             w1, f"Carry out this plan.\n\nThe task:\n{self.task}\n\nThe plan:\n{cut(plan['result'])}"))
         return self.review_loop(builder, w2, "Check this work against the task and the plan.\n\n"
@@ -145,7 +148,7 @@ class _Engine:
                                 pieces=2)
 
     def review_loop(self, doer, checker_tool, brief, pieces=1):
-        self.best = doer["result"] or ""
+        self.best = answer_without_notes(doer["result"] or "")
         check = self.one(lambda: self.start(
             checker_tool, f"{brief}\n\nThe work to check:\n{cut(doer['result'], pieces)}",
             role="checker", schema=VERDICT_SCHEMA))
@@ -158,7 +161,7 @@ class _Engine:
             redo = self.one(lambda: self.reply(
                 doer["id"], f"A checker found these issues with your work:\n{issues}\n"
                             "Please fix them and give your full updated answer."))
-            self.best = redo["result"] or ""
+            self.best = answer_without_notes(redo["result"] or "")
             check = self.one(lambda: self.reply(
                 first_check, "The work was revised. Here is the new answer:\n"
                              f"{cut(redo['result'])}\n\nPlease check it again.",
@@ -176,7 +179,7 @@ class _Engine:
         firsts = self.group([lambda t=t: self.start(t, question, read_only=True, board=False)
                              for t in tools])
         answers = [j["result"] or "" for j in firsts]
-        self.best = answers[0]
+        self.best = answer_without_notes(answers[0])
 
         def revise(i):
             others = "\n\n".join(f"Answer from {tools[k]}:\n{cut(answers[k], 2)}"
@@ -187,13 +190,13 @@ class _Engine:
 
         finals = self.group([revise(i) for i in range(3)])
         answers = [j["result"] or "" for j in finals]
-        self.best = answers[0]
+        self.best = answer_without_notes(answers[0])
         shown = "\n\n".join(f"Answer {n + 1} (from {tools[n]}):\n{cut(a, 3)}"
                             for n, a in enumerate(answers))
         merge = self.one(lambda: self.start(
             tools[0], f"Three agents answered the same question. Merge them into one answer.\n\n"
                       f"The question:\n{self.task}\n\n{shown}", role="manager"))
-        self.best = merge["result"] or ""
+        self.best = answer_without_notes(merge["result"] or "")
         return self.best
 
     # -- lead
@@ -288,9 +291,13 @@ class _Engine:
                 self.out(f"skipped a follow-up that is malformed or names an unknown job: {f}")
             else:
                 merged.setdefault(root, []).append(f["message"])
-        return {"done": r["done"],
-                "followups": [(root, "\n\n".join(m)) for root, m in merged.items()],
-                "new_tasks": self.clean_tasks(r.get("new_tasks"))}
+        cleaned = {"done": r["done"],
+                   "followups": [(root, "\n\n".join(m)) for root, m in merged.items()],
+                   "new_tasks": self.clean_tasks(r.get("new_tasks"))}
+        said = "done" if cleaned["done"] else \
+            f"{len(cleaned['followups'])} follow-ups, {len(cleaned['new_tasks'])} new tasks"
+        self.out(f"{job['id']} review: {said}")
+        return cleaned
 
 
 def run_mode(jobs, run: dict, task: str, out=print) -> dict:

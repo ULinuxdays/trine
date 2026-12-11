@@ -418,6 +418,58 @@ class FailureTests(unittest.TestCase):
         self.assertIn("ceiling", r["reason"])
 
 
+NOTED = "done it\n\nNOTES FOR TEAMMATES:\n- file is x"
+
+
+class TerminalOutputTests(unittest.TestCase):
+    def test_pair_summary_drops_notes_and_reports_verdict(self):
+        fake, r, lines = go("pair", [job(NOTED), job("", structured=OK)])
+        self.assertEqual(r["summary"], "done it")
+        self.assertIn("file is x", fake.calls[1]["text"])   # embedded answers are unchanged
+        self.assertIn("j2 verdict: ok", lines)
+        self.assertLess(lines.index("j2 done · 0"), lines.index("j2 verdict: ok"))
+
+    def test_verdict_with_issues(self):
+        _, r, lines = go("pair", [job(NOTED), job("", structured={
+            "ok": False, "issues": ["typo", "wrong name"]})], rounds=0)
+        self.assertIn("j2 verdict: 2 issue(s): typo; wrong name", lines)
+        self.assertEqual(r["summary"], "done it\n\nUnresolved: typo; wrong name")
+
+    def test_long_issues_are_cut(self):
+        _, _, lines = go("pair", [job("v"), job("", structured={
+            "ok": False, "issues": ["x" * 150, "y" * 150]})], rounds=0)
+        [line] = [x for x in lines if "verdict" in x]
+        self.assertEqual(line, "j2 verdict: 2 issue(s): " + ("x" * 150 + "; " + "y" * 150)[:200])
+
+    def test_every_check_reports(self):
+        _, r, lines = go("relay", [job("P"), job("b1"), job("", structured=BAD), job(NOTED),
+                                   job("", structured=OK)])
+        self.assertIn("j3 verdict: 1 issue(s): typo", lines)
+        self.assertIn("j5 verdict: ok", lines)
+        self.assertEqual(r["summary"], "done it")
+
+    def test_no_verdict_prints_none(self):
+        _, _, lines = go("pair", [job("v1"), job("", structured=None)])
+        self.assertFalse(any("verdict" in x for x in lines))
+
+    def test_lead_reviews(self):
+        script = [plan(("codex", "a")), job("ra"),
+                  review(False, "w", followups=[{"job": "j2", "message": "f"},
+                                                {"job": "nope", "message": "z"}],
+                         new_tasks=[("codex", "c"), ("antigravity", "d")]),
+                  job("ra2"), job("rc"), job("rd"), review()]
+        _, r, lines = go("lead", script)
+        self.assertIn("j3 review: 1 follow-ups, 2 new tasks", lines)
+        self.assertIn("j7 review: done", lines)
+        self.assertEqual(r["summary"], "all good")
+
+    def test_council_summary_drops_notes(self):
+        script = [job("A"), job("B"), job("C"), job("A2"), job("B2"), job("C2"),
+                  job("MERGED\nNOTES FOR TEAMMATES: none")]
+        _, r, _ = go("council", script)
+        self.assertEqual(r["summary"], "MERGED")
+
+
 class SchemaTests(unittest.TestCase):
     def check(self, schema):
         if schema.get("type") == "object":
