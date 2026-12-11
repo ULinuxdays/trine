@@ -192,6 +192,27 @@ class LeadTests(unittest.TestCase):
         self.assertTrue(any("unknown job" in line for line in lines))
         self.assertEqual(r["summary"], "final")
 
+    def test_rounds_run_out(self):
+        nd = lambda: review(False, "wip", followups=[{"job": "j2", "message": "f"},
+                                                     {"job": "nope", "message": "z"}],
+                            new_tasks=[("codex", "c")])
+        script = [plan(("codex", "a")), job("ra"), nd(), job("ra2"), job("rc"), nd()]
+        fake, r, _ = go("lead", script, rounds=1)
+        self.assertEqual(len(fake.calls), 6)   # plan, worker, review, reply, start, review
+        self.assertEqual(r["status"], "done")
+        self.assertIsNone(r["reason"])
+        self.assertEqual(r["summary"], "wip\nUnresolved: the manager still wanted 1 follow-ups "
+                                       "and 1 new tasks when the review rounds ran out")
+
+    def test_zero_rounds(self):
+        script = [plan(("codex", "a")), job("ra"),
+                  review(False, "wip", followups=[{"job": "j2", "message": "f"}])]
+        fake, r, _ = go("lead", script, rounds=0)
+        self.assertEqual(len(fake.calls), 3)
+        self.assertTrue(r["summary"].endswith(
+            "\nUnresolved: the manager still wanted 1 follow-ups and 0 new tasks "
+            "when the review rounds ran out"))
+
     def test_no_tasks(self):
         for p in (job("p", structured=None), job("p", structured={"tasks": [], "notes": ""})):
             fake, r, _ = go("lead", [p])

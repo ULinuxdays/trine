@@ -215,28 +215,25 @@ class _Engine:
 
         self.absorb(threads, owner, self.group([launch(t, x) for t, x in tasks], allow_cap=True))
         rounds = self.run["review_rounds"]
-        review = self.review(plan["id"], threads)
+        review = self.review(plan["id"], threads, owner)
         while not review["done"] and rounds > 0:
             rounds -= 1
             steps = []
-            for f in review["followups"]:
-                root = owner.get(f.get("job")) if isinstance(f, dict) else None
-                if root is None:
-                    self.out(f"skipped a follow-up naming an unknown job: {f}")
-                    continue
-
-                def go(root=root, message=str(f.get("message", ""))):
+            for root, message in review["followups"]:
+                def go(root=root, message=message):
                     job = self.reply(root, message)
                     threads[root] = job
                     owner[job["id"]] = root
                     return job
                 steps.append(go)
-            steps += [launch(t, x) for t, x in self.clean_tasks(review["new_tasks"])]
+            steps += [launch(t, x) for t, x in review["new_tasks"]]
             self.absorb(threads, owner, self.group(steps, allow_cap=True))
-            review = self.review(plan["id"], threads)
-        if not review["done"]:
-            self.out("the manager did not mark the work done; no review rounds left")
-        return self.best
+            review = self.review(plan["id"], threads, owner)
+        if review["done"]:
+            return self.best
+        self.out("the manager did not mark the work done; no review rounds left")
+        return (f"{self.best}\nUnresolved: the manager still wanted {len(review['followups'])} "
+                f"follow-ups and {len(review['new_tasks'])} new tasks when the review rounds ran out")
 
     @staticmethod
     def absorb(threads, owner, settled):
@@ -244,7 +241,7 @@ class _Engine:
         for job in settled:
             threads[owner[job["id"]]] = job
 
-    def review(self, plan_id, threads) -> dict:
+    def review(self, plan_id, threads, owner) -> dict:
         shown = "\n\n".join(f"Job {j['id']} on {j['tool']} ended {j['status']}:\n{cut(j['result'])}"
                             for j in threads.values())
         job = self.one(lambda: self.reply(
@@ -256,8 +253,15 @@ class _Engine:
         if not isinstance(r, dict) or not isinstance(r.get("done"), bool):
             raise _Stop("manager returned no review")
         self.best = r.get("summary") or ""
-        return {"done": r["done"], "followups": r.get("followups") or [],
-                "new_tasks": r.get("new_tasks") or []}
+        followups = []
+        for f in r.get("followups") or []:
+            root = owner.get(f.get("job")) if isinstance(f, dict) else None
+            if root is None:
+                self.out(f"skipped a follow-up naming an unknown job: {f}")
+            else:
+                followups.append((root, str(f.get("message", ""))))
+        return {"done": r["done"], "followups": followups,
+                "new_tasks": self.clean_tasks(r.get("new_tasks"))}
 
 
 def run_mode(jobs, run: dict, task: str, out=print) -> dict:
