@@ -14,7 +14,7 @@ MAX_PROMPT_BYTES = 100_000
 BOARD_LINES = 20
 ROLES = ("manager", "checker", "worker")
 FOLLOW_UP = "Follow-up from the agent that briefed you:\n"
-_STATUS_HIDDEN = ("prompt", "result", "structured", "schema")
+_STATUS_HIDDEN = ("prompt", "result", "structured", "schema", "session_total")
 
 
 class TrioError(Exception):
@@ -230,6 +230,7 @@ class Jobs:
         entries = []
         for job in jobs:
             entry = {k: v for k, v in job.items() if k not in _STATUS_HIDDEN}
+            entry["usage"] = job["usage"].to_dict()
             entry["counted"] = self.counted(job)
             entries.append(entry)
         remaining = max(0, run["ceiling"] - used) if run["ceiling"] else None

@@ -1,3 +1,4 @@
+import json
 import os
 import time
 
@@ -381,6 +382,18 @@ class StatusTests(JobsTestCase):
         for gone in ("prompt", "result", "structured", "schema"):
             self.assertNotIn(gone, job)
         self.assertEqual((job["id"], job["counted"]), ("j1", 1500))
+
+    def test_status_is_json(self):
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a")
+        self.finish("j1", usage=Usage(10, 2, 5), session_total=Usage(30, 4, 9))
+        result = self.jobs.status("r1")
+        json.dumps(result)
+        [job] = result["runs"][0]["jobs"]
+        self.assertEqual(job["usage"],
+                         {"fresh": 10, "cached": 2, "output": 5, "estimated": False})
+        self.assertNotIn("session_total", job)
+        self.assertEqual(job["counted"], 15)
 
     def test_no_ceiling_and_newest_five(self):
         for _ in range(7):
