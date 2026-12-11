@@ -144,29 +144,35 @@ def _validate(cfg: dict, fail) -> None:
         except ConfigError:
             fail(key, "use claude, codex or antigravity")
 
+    def table(key, v):
+        if not isinstance(v, dict):
+            fail(key, "must be a table")
+        return v
+
     tool("default_manager", cfg["default_manager"])
     for key in ("job_share", "job_timeout_minutes", "wait_seconds", "poll_seconds"):
         positive(key, cfg[key])
     if not _is_int(cfg["max_depth"]) or cfg["max_depth"] < 0:
         fail("max_depth", "must be a whole number, 0 or more")
 
-    for name, t in cfg["tools"].items():
+    for name, t in table("tools", cfg["tools"]).items():
         if name not in TOOLS:
             fail(f"tools.{name}", "use claude, codex or antigravity")
         if not isinstance(t, dict) or not isinstance(t.get("bin"), str) or not t["bin"]:
             fail(f"tools.{name}.bin", "must be a non-empty string")
-        for tr, model in (t.get("models") or {}).items():
+        for tr, model in table(f"tools.{name}.models", t.get("models", {})).items():
             if tr not in TIERS or not isinstance(model, str):
                 fail(f"tools.{name}.models.{tr}", "must map a tier to a model name")
 
-    for name, w in cfg["weights"].items():
+    for name, w in table("weights", cfg["weights"]).items():
         if name not in TOOLS:
             fail(f"weights.{name}", "use claude, codex or antigravity")
         positive(f"weights.{name}", w)
 
-    for level, s in cfg["spend"].items():
+    for level, s in table("spend", cfg["spend"]).items():
         if level not in TIERS:
             fail(f"spend.{level}", f"must be one of {', '.join(TIERS)}")
+        table(f"spend.{level}", s)
         for key in ("manager", "worker"):
             tier(f"spend.{level}.{key}", s.get(key))
         if not _is_int(s.get("subagents")) or s["subagents"] < -1:
@@ -177,7 +183,7 @@ def _validate(cfg: dict, fail) -> None:
         if not _is_int(s.get("ceiling")) or s["ceiling"] < 0:
             fail(f"spend.{level}.ceiling", "must be a whole number, 0 or more")
 
-    for name, m in cfg["modes"].items():
+    for name, m in table("modes", cfg["modes"]).items():
         p = f"modes.{name}"
         if not isinstance(m, dict) or m.get("flow") not in FLOWS:
             fail(f"{p}.flow", f"must be one of {', '.join(FLOWS)}")

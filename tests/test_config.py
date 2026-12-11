@@ -69,6 +69,20 @@ class ConfigTests(TrioTestCase):
     def test_bad_job_share(self):
         self.assertBad("job_share = 0\n", "job_share")
 
+    def test_wrong_type_tables(self):
+        cases = [
+            ("tools = 5\n", "tools"),
+            ("weights = 5\n", "weights"),
+            ("spend = 5\n", "spend"),
+            ("[spend]\nlow = 5\n", "spend.low"),
+            ('[tools.claude]\nmodels = "x"\n', "tools.claude.models"),
+            ("modes = 5\n", "modes"),
+            ("[modes]\nmine = 5\n", "modes.mine"),
+        ]
+        for text, key in cases:
+            with self.subTest(text=text):
+                self.assertBad(text, key)
+
     def test_write_config_uses_fakes(self):
         self.write_config()
         c = load_config()
