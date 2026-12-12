@@ -211,6 +211,12 @@ class SchemaTests(McpTestCase):
 
 
 class TeamStartTests(McpTestCase):
+    def test_deleted_folder(self):
+        with mock.patch("os.getcwd", side_effect=FileNotFoundError):
+            failed, text = self.call("team_start", {"mode": "pair"})
+        self.assertTrue(failed)
+        self.assertIn("specify an absolute working folder", text)
+
     def test_team_start(self):
         text = self.ok("team_start", {"mode": "lead"})
         for word in ("r1", "claude", "antigravity"):
@@ -601,6 +607,10 @@ class ConfigReloadTests(McpTestCase):
         self.assertTrue(limited["isError"])
         self.assertEqual(limited["content"][0]["text"], DayCeilingTests.REFUSAL.format(500))
         self.assertFalse(raised["isError"])
+
+    def test_control_key_warning(self):
+        result, = self.session(lambda: self.rewrite(r'"bad\u001b[31m\t\u007f\u009bkey" = 1'))
+        self.assertIn("bad?[31m???key: unknown key", result["content"][-1]["text"])
 
     def test_bad_config_warns_until_fixed(self):
         self.rewrite("day_ceiling = 500")

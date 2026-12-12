@@ -1,3 +1,4 @@
+import io
 import os
 import sqlite3
 import subprocess
@@ -86,6 +87,18 @@ class StoreTests(TrioTestCase):
 
     def test_unused_helpers_are_gone(self):
         self.assertFalse(hasattr(Store, "usage_by_tool"))
+
+    def test_failed_rollback_reports_error(self):
+        commit = sqlite3.OperationalError("commit failed")
+        rollback = sqlite3.OperationalError("disk\nerror")
+        with mock.patch.object(self.store, "conn") as conn, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            conn.execute.side_effect = [None, commit, rollback]
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                with self.store.transaction():
+                    pass
+        self.assertIs(caught.exception, commit)
+        self.assertEqual(err.getvalue(), "trio: ROLLBACK failed: disk error\n")
 
     def test_failed_commit_rolls_back(self):
         conn = self.store.conn

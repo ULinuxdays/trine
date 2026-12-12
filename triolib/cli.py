@@ -414,5 +414,6 @@ def main(argv: "list[str] | None" = None) -> int:
         return EXIT_DONE
     except OSError as e:
         _silence_stdout()
-        _complain(f"trio: {e.strerror or e}")
+        detail = str(e) if e.filename is not None else e.strerror or e
+        _complain(f"trio: {detail}")
         return EXIT_STOPPED

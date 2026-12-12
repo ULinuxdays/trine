@@ -1,5 +1,6 @@
 import difflib
 import math
+import re
 import tomllib
 from pathlib import Path
 
@@ -193,7 +194,8 @@ def _validate(cfg: dict, fail) -> None:
         table(f"tools.{name}", t, ("bin", "models"))
         if not isinstance(t.get("bin"), str) or not t["bin"]:
             fail(f"tools.{name}.bin", "must be a non-empty string")
-        for tr, model in table(f"tools.{name}.models", t.get("models", {})).items():
+        models = table(f"tools.{name}.models", t.get("models", {}), TIERS, "tier")
+        for tr, model in models.items():
             if not isinstance(model, str):
                 fail(f"tools.{name}.models.{tr}", "must map a tier to a model name")
 
@@ -240,6 +242,7 @@ def load_config(path: Path | None = None) -> dict:
 
     def fail(key, msg):
         key = key.replace("\n", "\\n").replace("\r", "\\r")
+        key = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", key)
         raise ConfigError(f"{path}: {key}: {msg}")
 
     user = {}

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import sys
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -122,8 +123,12 @@ class Store:
             yield self
             self.conn.execute("COMMIT")
         except BaseException:
-            with suppress(sqlite3.Error):   # preserve the original failure
+            try:
                 self.rollback_open_transaction()
+            except sqlite3.Error as error:
+                with suppress(OSError, ValueError):  # stderr may also be unavailable
+                    detail = " ".join(str(error).splitlines())
+                    print(f"trio: ROLLBACK failed: {detail}", file=sys.stderr)
             raise
 
     def rollback_open_transaction(self) -> None:

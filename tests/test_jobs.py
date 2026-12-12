@@ -48,7 +48,7 @@ class StartTests(JobsTestCase):
         with self.assertRaises(TrioError) as error:
             self.jobs.start_run("pair")
         self.assertEqual(str(error.exception), "the current folder no longer exists; "
-                         "cd to another folder or pass --cwd")
+                         "change folders or specify an absolute working folder")
         self.assertEqual(self.store.list_runs(), [])
 
     def test_work_folder_invalid_encoding(self):

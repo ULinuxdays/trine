@@ -170,6 +170,7 @@ class ConfigTests(TrioTestCase):
                 ("[spend.low]\ncieling = 5", "spend.low.cieling", "key", "ceiling"),
                 ("[modes.mine]\nworker = []", "modes.mine.worker", "key", "workers"),
                 ('[tools.claude]\nbinary = "x"', "tools.claude.binary", "key", "bin"),
+                ('[tools.claude.models]\nhihg = "opus"', "tools.claude.models.hihg", "tier", "high"),
                 ("[tools.claud]", "tools.claud", "tool", "claude"),
                 ("[weights]\ncodx = 1", "weights.codx", "tool", "codex"),
                 ("[sped.low]", "sped", "key", "spend")):
@@ -186,8 +187,8 @@ class ConfigTests(TrioTestCase):
 
     def test_custom_mode_and_model_names(self):
         self.cfg('[modes.anything-goes]\nflow = "pair"\n[modes."50%"]\nflow = "lead"\n'
-                 '[tools.claude.models]\ncustom = "model"')
-        self.assertBad("[tools.claude.models.custom]\nname = 1", "tools.claude.models.custom")
+                 '[tools.claude.models]\nhigh = "custom-model"')
+        self.assertBad("[tools.claude.models.high]\nname = 1", "tools.claude.models.high")
 
     def test_bad_tier(self):
         self.assertBad('[spend.low]\nworker = "lo"\n', "spend.low.worker")

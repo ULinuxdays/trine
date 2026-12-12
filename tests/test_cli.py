@@ -523,6 +523,18 @@ class InterruptTests(CliTestCase):
 
 
 class OutputAndFolderTests(CliTestCase):
+    def test_file_error(self):
+        error = PermissionError(errno.EACCES, "Permission denied", "/tmp/a\nfile")
+        with mock.patch.object(cli, "_dispatch", side_effect=error), \
+                mock.patch.object(cli, "_silence_stdout"), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main([]), cli.EXIT_STOPPED)
+        self.assertEqual(err.getvalue(), f"trio: {error}\n")
+
+    def test_control_key(self):
+        self.config_file.write_text(r'"bad\u001b[31m\t\u007f\u009bkey" = 1')
+        self.assertIn("bad?[31m???key: unknown key", self.fails("status"))
+
     def test_full_device(self):
         with open("/dev/full", "wb") as full:
             for args in (["status"], ["--version"], ["--help"], ["run", "write hello"]):
@@ -562,7 +574,7 @@ class OutputAndFolderTests(CliTestCase):
                                      capture_output=True, text=True, timeout=TIMEOUT)
                 self.assertEqual(out.returncode, 2, out.stderr)
                 self.assertEqual(out.stderr, "trio: the current folder no longer exists; "
-                                 "cd to another folder or pass --cwd\n")
+                                 "change folders or specify an absolute working folder\n")
         self.assertEqual(self.store().list_runs(), [])
 
     def test_non_utf8_folder(self):

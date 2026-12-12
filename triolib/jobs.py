@@ -63,7 +63,7 @@ def _work_folder(cwd) -> str:
         path = os.path.abspath(cwd or os.getcwd())
     except FileNotFoundError:
         raise TrioError("the current folder no longer exists; "
-                        "cd to another folder or pass --cwd") from None
+                        "change folders or specify an absolute working folder") from None
     try:
         path.encode("utf-8")
     except UnicodeEncodeError:
