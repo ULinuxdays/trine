@@ -14,8 +14,8 @@ tools you put on a team, signed in.
 trio doctor      # checks each tool: found, version, signed in, trio registered, skill installed
 ```
 
-`setup` writes a default config to `~/.config/trio/config.toml` if there is none (it never
-overwrites yours) and prints every change it makes. State and logs live in `~/.local/state/trio`.
+`setup` creates `~/.config/trio/config.toml` if missing and prints each change. Open sessions
+reload edits on the next trio call. State and logs live in `~/.local/state/trio`.
 
 ## From the terminal
 

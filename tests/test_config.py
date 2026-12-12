@@ -4,7 +4,7 @@ import unittest
 from helpers import TrioTestCase
 from triolib.config import (ConfigError, canonical_tool, fmt_tokens,
                             load_config, parse_tokens, skills_for)
-from triolib.config import DEFAULT_CONFIG_TOML
+from triolib.config import DEFAULT_CONFIG_TOML, DEFAULTS, MAX_TOKENS
 from triolib import paths
 
 
@@ -35,12 +35,39 @@ class ConfigTests(TrioTestCase):
                       "day_ceiling = 0\n", DEFAULT_CONFIG_TOML)
 
     def test_day_ceiling_must_be_a_whole_number(self):
-        for bad in ("-1", "1.5", '"2M"', "true", "[1]"):
+        for bad in ("-1", "1.5", '"2M"', "true", "[1]", "9223372036854775808"):
             self.config_file.write_text(f"day_ceiling = {bad}\n")
             with self.assertRaises(ConfigError, msg=bad) as cm:
                 load_config()
             self.assertEqual(str(cm.exception),
-                             f"{self.config_file}: day_ceiling: must be a whole number, 0 or more")
+                             f"{self.config_file}: day_ceiling: must be a whole number from 0 to {MAX_TOKENS}")
+
+    def test_the_file_setup_writes_still_loads(self):
+        self.assertEqual(self.cfg(DEFAULT_CONFIG_TOML), DEFAULTS)
+
+    def test_numeric_limits(self):
+        numbers = {"job_share": 1, "job_timeout_minutes": 10080, "wait_seconds": 604800,
+                   "poll_seconds": 60, "weights.codex": 1000}
+        integers = {"day_ceiling": (0, MAX_TOKENS), "max_depth": (1, 10),
+                    "spend.low.ceiling": (0, MAX_TOKENS), "spend.low.parallel": (1, 100),
+                    "spend.low.review_rounds": (1, 100), "spend.low.subagents": (-1, 100)}
+        tops = dict(numbers)
+        for key, high in numbers.items():
+            self.check_range(key, [0, high + 1, "nan", "inf", "1e300", 10**400],
+                             f"must be a number above 0 and at most {high}")
+        for key, (low, high) in integers.items():
+            self.check_range(key, [low - 1, high + 1, 2**63, "nan", "inf", "true", 1.5],
+                             f"must be a whole number from {low} to {high}")
+            tops[key] = high
+        self.cfg("\n".join(f"{key} = {value}" for key, value in tops.items()))
+        self.cfg("max_depth = 1\nspend.low.subagents = -1")
+
+    def check_range(self, key, bad, message):
+        for value in bad:
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(ConfigError) as error:
+                    self.cfg(f"{key} = {value}")
+                self.assertEqual(str(error.exception), f"{self.config_file}: {key}: {message}")
 
     def test_skills_defaults(self):
         got = {k: v["skills"] for k, v in load_config()["spend"].items()}
@@ -121,6 +148,9 @@ class ConfigTests(TrioTestCase):
         self.assertEqual(fmt_tokens(151234), "151k")
         self.assertEqual(fmt_tokens(1300000), "1.3M")
 
+    def test_integer_past_parser_limit(self):
+        self.assertBad("day_ceiling = " + "9" * 5000)
+
     def test_broken_toml(self):
         self.assertBad("x = [")
 
@@ -131,6 +161,33 @@ class ConfigTests(TrioTestCase):
                 load_config()
             self.assertEqual(str(cm.exception),
                              f"{self.config_file}: not valid TOML (nested too deeply)")
+
+    def test_unknown_names(self):
+        for text, path, what, suggestion in (
+                ("day_cieling = 5", "day_cieling", "key", "day_ceiling"),
+                ("job_shar = 1", "job_shar", "key", "job_share"),
+                ("[spend.hihg]", "spend.hihg", "spend level", "high"),
+                ("[spend.low]\ncieling = 5", "spend.low.cieling", "key", "ceiling"),
+                ("[modes.mine]\nworker = []", "modes.mine.worker", "key", "workers"),
+                ('[tools.claude]\nbinary = "x"', "tools.claude.binary", "key", "bin"),
+                ("[tools.claud]", "tools.claud", "tool", "claude"),
+                ("[weights]\ncodx = 1", "weights.codx", "tool", "codex"),
+                ("[sped.low]", "sped", "key", "spend")):
+            with self.subTest(text=text):
+                with self.assertRaises(ConfigError) as error:
+                    self.cfg(text)
+                self.assertEqual(str(error.exception), f"{self.config_file}: {path}: "
+                                 f"unknown {what}; did you mean {suggestion}?")
+
+    def test_unknown_names_without_a_match(self):
+        self.assertBad("zzz = 1", "zzz: unknown key; known: " + ", ".join(DEFAULTS))
+        self.assertBad("[tools.gpt]", "tools.gpt: unknown tool; known: claude, codex, antigravity")
+        self.assertBad('"bad\\nkey" = 1', r"bad\nkey: unknown key")
+
+    def test_custom_mode_and_model_names(self):
+        self.cfg('[modes.anything-goes]\nflow = "pair"\n[modes."50%"]\nflow = "lead"\n'
+                 '[tools.claude.models]\ncustom = "model"')
+        self.assertBad("[tools.claude.models.custom]\nname = 1", "tools.claude.models.custom")
 
     def test_bad_tier(self):
         self.assertBad('[spend.low]\nworker = "lo"\n', "spend.low.worker")

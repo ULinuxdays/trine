@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import resource
 import signal
 import subprocess
 import sys
@@ -401,13 +402,20 @@ class FlowTests(CliTestCase):
 
 
 class InterruptTests(CliTestCase):
+    def test_sigquit_stops_the_run(self):
+        self.interrupt(signal.SIGQUIT)
+
     def interrupt(self, *signals):
+        def reset_signals():
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            for sig in (signal.SIGHUP, signal.SIGQUIT):
+                signal.signal(sig, signal.SIG_DFL)
+
         proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
                                 cwd=self.work, env=self.env(FAKE_DELAY="20"),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
-                                # a test run under nohup must still see a plain SIGHUP
-                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
+                                preexec_fn=reset_signals)
         self.addCleanup(_kill, proc)
         lines = []
 
@@ -483,12 +491,12 @@ class InterruptTests(CliTestCase):
         self.interrupt(signal.SIGINT, signal.SIGINT)
 
     def test_handler_ignores_further_signals_before_raising(self):
-        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        saved = {sig: signal.getsignal(sig) for sig in cli.STOP_SIGNALS}
         try:
             with self.assertRaises(KeyboardInterrupt):
                 cli._interrupt(signal.SIGINT, None)
-            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
-            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+            for sig in saved:
+                self.assertEqual(signal.getsignal(sig), signal.SIG_IGN)
         finally:
             for sig, handler in saved.items():
                 signal.signal(sig, handler)
@@ -508,10 +516,63 @@ class InterruptTests(CliTestCase):
         self.assertFalse(store.conn.in_transaction)
 
     def test_handlers_are_restored_after_an_in_process_run(self):
-        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        before = {sig: signal.getsignal(sig) for sig in cli.STOP_SIGNALS}
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(["run", "--mode", "pair", "write hello"]), 0)
         self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
+
+
+class OutputAndFolderTests(CliTestCase):
+    def test_full_device(self):
+        with open("/dev/full", "wb") as full:
+            for args in (["status"], ["--version"], ["--help"], ["run", "write hello"]):
+                with self.subTest(args=args):
+                    out = subprocess.run([TRIO, *args], cwd=self.work, stdout=full,
+                                         stderr=subprocess.PIPE, text=True, timeout=TIMEOUT)
+                    self.assertEqual(out.returncode, 1, out.stderr)
+                    self.assertEqual(out.stderr, "trio: No space left on device\n")
+            out = subprocess.run([TRIO, "status"], stdout=full, stderr=full, timeout=TIMEOUT)
+            self.assertEqual(out.returncode, 1)
+        store = self.store()
+        self.assertEqual(store.get_run("r1")["status"], "stopped")
+        self.assertEqual(store.list_jobs("r1"), [])
+
+    def test_full_mid_run(self):
+        class Full(io.StringIO):
+            def write(self, text):
+                if "started" in text:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                return super().write(text)
+
+        err = io.StringIO()
+        with contextlib.redirect_stdout(Full()), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["run", "--mode", "pair", "write hello"]), 1)
+        self.assertEqual(err.getvalue(), "trio: No space left on device\n")
+        store = self.store()
+        self.assertEqual(store.get_run("r1")["status"], "stopped")
+        self.assertEqual([j["status"] for j in store.list_jobs("r1")], ["cancelled"])
+
+    def test_deleted_folder(self):
+        for args in ([], ["--cwd", "rel"]):
+            with self.subTest(args=args):
+                gone = self.tmp / "gone"
+                gone.mkdir()
+                out = subprocess.run(["sh", "-c", 'rmdir "$0" && exec "$@"', gone,
+                                      TRIO, "run", *args, "write hello"], cwd=gone,
+                                     capture_output=True, text=True, timeout=TIMEOUT)
+                self.assertEqual(out.returncode, 2, out.stderr)
+                self.assertEqual(out.stderr, "trio: the current folder no longer exists; "
+                                 "cd to another folder or pass --cwd\n")
+        self.assertEqual(self.store().list_runs(), [])
+
+    def test_non_utf8_folder(self):
+        bad = os.fsencode(self.tmp) + b"/caf\xe9"
+        os.mkdir(bad)
+        out = subprocess.run([TRIO, "run", "write hello"], cwd=bad, capture_output=True,
+                             text=True, timeout=TIMEOUT)
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertRegex(out.stderr, r"^trio: cannot work in .*caf�: the folder's name is not valid UTF-8\n$")
+        self.assertEqual(self.store().list_runs(), [])
 
 
 class ClosedPipeTests(CliTestCase):
@@ -568,6 +629,16 @@ class ClosedPipeTests(CliTestCase):
 
 
 class InspectTests(CliTestCase):
+    def test_unknown_names_on_status(self):
+        self.write_config(top_toml="day_cieling = 5")
+        self.assertEqual(self.fails("status"), f"trio: {self.config_file}: day_cieling: "
+                         "unknown key; did you mean day_ceiling?\n")
+
+    def test_numeric_limits_on_status(self):
+        self.write_config(top_toml="job_share = nan")
+        self.assertEqual(self.fails("status"), f"trio: {self.config_file}: job_share: "
+                         "must be a number above 0 and at most 1\n")
+
     def test_version(self):
         self.assertEqual(self.ok("--version"), f"trio {__version__}\n")
 

@@ -1,6 +1,13 @@
-import unittest
-
 import os
+import sqlite3
+import subprocess
+import sys
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+
+from triolib import store
 
 from helpers import TrioTestCase
 from triolib.paths import StateError
@@ -23,6 +30,47 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(Usage.from_dict(None), Usage())
 
 
+class OpenStoreTests(TrioTestCase):
+    def test_locked_then_ready(self):
+        conn = mock.Mock()
+        conn.execute.side_effect = [sqlite3.OperationalError("database is locked")] * 2 + [None]
+        store._use_wal(conn, 2)
+        self.assertEqual(conn.execute.call_args_list, [mock.call("PRAGMA journal_mode = WAL")] * 3)
+
+    def test_other_error_not_retried(self):
+        conn = mock.Mock()
+        conn.execute.side_effect = sqlite3.OperationalError("disk full")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "disk full"):
+            store._use_wal(conn, 2)
+        conn.execute.assert_called_once()
+
+    def test_lock_timeout(self):
+        conn = mock.Mock()
+        conn.execute.side_effect = sqlite3.OperationalError("database is locked")
+        with mock.patch("triolib.store.time.monotonic", side_effect=[0, 1, 2]):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                store._use_wal(conn, 2)
+        self.assertEqual(conn.execute.call_count, 2)
+
+    def test_concurrent_first_open(self):
+        child = """
+import sys, time
+from triolib.store import Store
+time.sleep(max(0, float(sys.argv[1]) - time.monotonic()))
+Store().close()
+"""
+        def run_child(start):
+            return subprocess.run([sys.executable, "-c", child, str(start)], env=env,
+                                  capture_output=True, timeout=30)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for i in range(3):
+                env = dict(os.environ, TRIO_HOME=str(self.tmp / f"state{i}"))
+                results = list(pool.map(run_child, [time.monotonic() + 0.4] * 8))
+                for result in results:
+                    self.assertEqual((result.returncode, result.stderr), (0, b""))
+
+
 class StoreTests(TrioTestCase):
     def setUp(self):
         super().setUp()
@@ -38,6 +86,24 @@ class StoreTests(TrioTestCase):
 
     def test_unused_helpers_are_gone(self):
         self.assertFalse(hasattr(Store, "usage_by_tool"))
+
+    def test_failed_commit_rolls_back(self):
+        conn = self.store.conn
+        conn.executescript("""
+            PRAGMA foreign_keys = ON;
+            CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY);
+            CREATE TEMP TABLE child (id INTEGER REFERENCES parent(id)
+                                     DEFERRABLE INITIALLY DEFERRED);
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.store.transaction():
+                self.run1()
+                conn.execute("INSERT INTO child VALUES (1)")
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(self.store.list_runs(), [])
+        with self.store.transaction():
+            self.run1()
+        self.assertEqual(len(self.store.list_runs()), 1)
 
     def test_jobs_listed_in_order(self):
         self.run1()

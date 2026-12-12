@@ -1,3 +1,4 @@
+import difflib
 import math
 import tomllib
 from pathlib import Path
@@ -92,6 +93,11 @@ def canonical_tool(name: str) -> str:
     return key
 
 
+WEEK_MINUTES = 7 * 24 * 60
+WEEK_SECONDS = WEEK_MINUTES * 60
+MAX_WEIGHT = 1000
+MAX_COUNT = 100
+MAX_DEPTH = 10
 MAX_TOKENS = 2 ** 63 - 1   # the most the store can hold
 
 
@@ -145,9 +151,13 @@ def _is_int(v) -> bool:
 
 
 def _validate(cfg: dict, fail) -> None:
-    def positive(key, v):
-        if not _is_num(v) or v <= 0:
-            fail(key, "must be a number greater than 0")
+    def above0(key, v, high):
+        if not _is_num(v) or not 0 < v <= high:
+            fail(key, f"must be a number above 0 and at most {high}")
+
+    def whole(key, v, low, high):
+        if not _is_int(v) or not low <= v <= high:
+            fail(key, f"must be a whole number from {low} to {high}")
 
     def tier(key, v):
         if v not in TIERS:
@@ -159,52 +169,52 @@ def _validate(cfg: dict, fail) -> None:
         except ConfigError:
             fail(key, "use claude, codex or antigravity")
 
-    def table(key, v):
+    def table(key, v, known=None, what="key"):
         if not isinstance(v, dict):
             fail(key, "must be a table")
+        if known is not None:
+            for name in v:
+                if name not in known:
+                    match = difflib.get_close_matches(name, known, n=1)
+                    hint = f"did you mean {match[0]}?" if match else f"known: {', '.join(known)}"
+                    fail(f"{key}.{name}" if key else name, f"unknown {what}; {hint}")
         return v
 
+    table("", cfg, DEFAULTS)
     tool("default_manager", cfg["default_manager"])
-    for key in ("job_share", "job_timeout_minutes", "wait_seconds", "poll_seconds"):
-        positive(key, cfg[key])
-    if not _is_int(cfg["max_depth"]) or cfg["max_depth"] < 0:
-        fail("max_depth", "must be a whole number, 0 or more")
-    if not _is_int(cfg["day_ceiling"]) or cfg["day_ceiling"] < 0:
-        fail("day_ceiling", "must be a whole number, 0 or more")
+    above0("job_share", cfg["job_share"], 1)
+    above0("job_timeout_minutes", cfg["job_timeout_minutes"], WEEK_MINUTES)
+    above0("wait_seconds", cfg["wait_seconds"], WEEK_SECONDS)
+    above0("poll_seconds", cfg["poll_seconds"], 60)
+    whole("max_depth", cfg["max_depth"], 1, MAX_DEPTH)
+    whole("day_ceiling", cfg["day_ceiling"], 0, MAX_TOKENS)
 
-    for name, t in table("tools", cfg["tools"]).items():
-        if name not in TOOLS:
-            fail(f"tools.{name}", "use claude, codex or antigravity")
-        if not isinstance(t, dict) or not isinstance(t.get("bin"), str) or not t["bin"]:
+    for name, t in table("tools", cfg["tools"], TOOLS, "tool").items():
+        table(f"tools.{name}", t, ("bin", "models"))
+        if not isinstance(t.get("bin"), str) or not t["bin"]:
             fail(f"tools.{name}.bin", "must be a non-empty string")
         for tr, model in table(f"tools.{name}.models", t.get("models", {})).items():
-            if tr not in TIERS or not isinstance(model, str):
+            if not isinstance(model, str):
                 fail(f"tools.{name}.models.{tr}", "must map a tier to a model name")
 
-    for name, w in table("weights", cfg["weights"]).items():
-        if name not in TOOLS:
-            fail(f"weights.{name}", "use claude, codex or antigravity")
-        positive(f"weights.{name}", w)
+    for name, w in table("weights", cfg["weights"], TOOLS, "tool").items():
+        above0(f"weights.{name}", w, MAX_WEIGHT)
 
-    for level, s in table("spend", cfg["spend"]).items():
-        if level not in TIERS:
-            fail(f"spend.{level}", f"must be one of {', '.join(TIERS)}")
-        table(f"spend.{level}", s)
+    for level, s in table("spend", cfg["spend"], TIERS, "spend level").items():
+        table(f"spend.{level}", s, DEFAULTS["spend"]["low"])
         for key in ("manager", "worker"):
             tier(f"spend.{level}.{key}", s.get(key))
-        if not _is_int(s.get("subagents")) or s["subagents"] < -1:
-            fail(f"spend.{level}.subagents", "must be a whole number, -1 or more")
+        whole(f"spend.{level}.subagents", s.get("subagents"), -1, MAX_COUNT)
         if not isinstance(s.get("skills", True), bool):
             fail(f"spend.{level}.skills", "must be true or false")
         for key in ("review_rounds", "parallel"):
-            if not _is_int(s.get(key)) or s[key] < (1 if key == "parallel" else 0):
-                fail(f"spend.{level}.{key}", "must be a whole number")
-        if not _is_int(s.get("ceiling")) or s["ceiling"] < 0:
-            fail(f"spend.{level}.ceiling", "must be a whole number, 0 or more")
+            whole(f"spend.{level}.{key}", s.get(key), 1, MAX_COUNT)
+        whole(f"spend.{level}.ceiling", s.get("ceiling"), 0, MAX_TOKENS)
 
     for name, m in table("modes", cfg["modes"]).items():
         p = f"modes.{name}"
-        if not isinstance(m, dict) or m.get("flow") not in FLOWS:
+        table(p, m, ("flow", "manager", "workers", "manager_tier", "worker_tier"))
+        if m.get("flow") not in FLOWS:
             fail(f"{p}.flow", f"must be one of {', '.join(FLOWS)}")
         if "manager" in m:
             tool(f"{p}.manager", m["manager"])
@@ -229,6 +239,7 @@ def load_config(path: Path | None = None) -> dict:
     path = Path(path) if path else config_path()
 
     def fail(key, msg):
+        key = key.replace("\n", "\\n").replace("\r", "\\r")
         raise ConfigError(f"{path}: {key}: {msg}")
 
     user = {}
@@ -241,7 +252,7 @@ def load_config(path: Path | None = None) -> dict:
             user = tomllib.loads(path.read_bytes().decode("utf-8"))
         except UnicodeDecodeError:
             raise ConfigError(f"{path}: not valid UTF-8") from None
-        except tomllib.TOMLDecodeError as e:
+        except ValueError as e:   # TOMLDecodeError or an integer past Python’s digit limit
             raise ConfigError(f"{path}: not valid TOML ({e})") from None
         except RecursionError:
             raise ConfigError(f"{path}: not valid TOML (nested too deeply)") from None

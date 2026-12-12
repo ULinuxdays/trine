@@ -1,12 +1,14 @@
 import json
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import paths
 from .usage import Usage
 
+MAX_ID = 2**63 - 1
+OPEN_RETRY_SECONDS = 5.0
 ACTIVE = ("queued", "running")
 TERMINAL = ("done", "failed", "stopped_over_cap", "timed_out", "cancelled")
 
@@ -81,16 +83,29 @@ def _check(fields, allowed):
             raise ValueError(f"unknown field: {key}")
 
 
+def _use_wal(conn, seconds):
+    # Concurrent first opens can fail here without invoking SQLite's busy handler.
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 class Store:
     def __init__(self, path: Path | None = None):
         self.path = Path(path) if path else paths.db_path()
         self.conn = None
         try:
-            self.conn = sqlite3.connect(str(self.path), timeout=30,
+            self.conn = sqlite3.connect(str(self.path), timeout=0,
                                         isolation_level=None)
             self.conn.row_factory = sqlite3.Row
+            _use_wal(self.conn, OPEN_RETRY_SECONDS)
             self.conn.execute("PRAGMA busy_timeout = 30000")
-            self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.executescript(_SCHEMA)
         except (sqlite3.Error, OSError) as e:
             if self.conn is not None:
@@ -105,10 +120,11 @@ class Store:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             yield self
+            self.conn.execute("COMMIT")
         except BaseException:
-            self.conn.execute("ROLLBACK")
+            with suppress(sqlite3.Error):   # preserve the original failure
+                self.rollback_open_transaction()
             raise
-        self.conn.execute("COMMIT")
 
     def rollback_open_transaction(self) -> None:
         """Roll back a transaction an interruption left open; do nothing otherwise."""

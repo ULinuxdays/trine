@@ -15,9 +15,9 @@ from . import __version__
 from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens, skills_for
 from .context import runner_ancestors, worker_context
 from .jobs import Jobs, TrioError, usage_line
-from .paths import StateError
+from .paths import StateError, config_path
 from .runner import NOTES_MARKER, answer_without_notes, claimed_depth
-from .store import ACTIVE
+from .store import ACTIVE, MAX_ID
 from .team import role_sheet
 
 # Capability probes (Codex sends resources/list): answered with nothing to offer, at any depth.
@@ -48,8 +48,8 @@ def _text(desc, **extra):
     return {"type": "string", "description": desc, **extra}
 
 
-def _number(desc):
-    return {"type": "number", "minimum": 0, "description": desc}
+def _number(desc, **extra):
+    return {"type": "number", "minimum": 0, "description": desc, **extra}
 
 
 def _tool(name, description, required=(), **properties):
@@ -111,7 +111,7 @@ TOOLS = [
           to=_text("Who the message is for, such as codex; omit for everyone.")),
     _tool("board_read", "Read the run's shared board, oldest message first.",
           run=_name(_RUN_OPT),
-          since=_number("Only messages with an id above this number.")),
+          since=_number("Only messages with an id above this number.", maximum=MAX_ID)),
     _tool("status", "Show runs, their jobs and token usage; the newest five runs if no run "
                     "is given or known.",
           run=_name(_RUN_OPT)),
@@ -127,7 +127,7 @@ _TYPES = {
     "string": ("a string", lambda v: isinstance(v, str)),
     "integer": ("an integer", lambda v: isinstance(v, int) and not isinstance(v, bool)),
     "number": ("a number", lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
-               and math.isfinite(v)),
+               and (isinstance(v, int) or math.isfinite(v))),
     "boolean": ("true or false", lambda v: isinstance(v, bool)),
     "array": ("a list", lambda v: isinstance(v, list)),
 }
@@ -153,6 +153,8 @@ def _check(name, value, schema):
         bad("one of " + ", ".join(schema["enum"]))
     if "minimum" in schema and value < schema["minimum"]:
         bad(f"{schema['minimum']} or more")
+    if "maximum" in schema and value > schema["maximum"]:
+        bad(f"{schema['maximum']} or less")
     if isinstance(value, list):
         if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
             bad(f"a list of {schema.get('minItems', 0)} to {schema['maxItems']} items"
@@ -369,6 +371,47 @@ class _Unavailable:
         raise self._error
 
 
+def _stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ConfigError(f"{path}: cannot read ({e.strerror or e})") from None
+    return info.st_mtime_ns, info.st_size
+
+
+class _ConfigWatch:
+    def __init__(self, path, depth):
+        self.path = path
+        self.depth = depth
+        self.jobs = None
+        self.stamp = object()   # even a missing file needs an initial load
+        self.warning = None
+        self.refresh()
+
+    def refresh(self):
+        stamp = object()   # retry a failed stat even if the file later has the same stamp
+        try:
+            stamp = _stamp(self.path)
+            if stamp == self.stamp:
+                return
+            config = load_config(self.path)
+            if isinstance(self.jobs, Jobs):
+                self.jobs.config = config
+            else:
+                self.jobs = Jobs(config=config, depth=self.depth)
+            self.warning = None
+        except (ConfigError, TrioError, StateError, OSError, sqlite3.Error) as e:
+            if isinstance(self.jobs, Jobs):
+                self.warning = f"warning: {e}; the last config that loaded is still in use"
+            else:
+                if self.jobs is None:
+                    print(f"trio mcp: {e}", file=sys.stderr)
+                self.jobs = _Unavailable(e)
+        self.stamp = stamp
+
+
 def serve(stdin=None, stdout=None) -> None:
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
@@ -377,11 +420,7 @@ def serve(stdin=None, stdout=None) -> None:
     except (StateError, OSError, sqlite3.Error):   # the run of a job is read from the store
         depth = max(claimed_depth(os.environ), len(runner_ancestors()))
         ctx = {"depth": depth, "run": None, "job": None, "caller": None}
-    try:
-        jobs = Jobs(config=load_config(), depth=ctx["depth"])   # config first: no stray store
-    except (ConfigError, TrioError, StateError, OSError, sqlite3.Error) as e:
-        print(f"trio mcp: {e}", file=sys.stderr)
-        jobs = _Unavailable(e)
+    watch = _ConfigWatch(config_path(), ctx["depth"])
     try:
         for line in stdin:
             if not line.strip():
@@ -392,7 +431,12 @@ def serve(stdin=None, stdout=None) -> None:
                 out = _error(None, PARSE_ERROR, "not valid JSON")
             else:
                 try:
-                    out = handle(msg, jobs, ctx)
+                    call = isinstance(msg, dict) and msg.get("method") == "tools/call"
+                    if call:
+                        watch.refresh()
+                    out = handle(msg, watch.jobs, ctx)
+                    if call and watch.warning and out and "result" in out:
+                        out["result"]["content"].append({"type": "text", "text": watch.warning})
                 except Exception as e:   # never a traceback on the protocol stream
                     print(f"trio mcp: {type(e).__name__}: {e}", file=sys.stderr)
                     msg_id = msg.get("id") if isinstance(msg, dict) else None
@@ -401,5 +445,5 @@ def serve(stdin=None, stdout=None) -> None:
                 stdout.write(json.dumps(out, separators=(",", ":")).encode("ascii") + b"\n")
                 stdout.flush()
     finally:
-        if isinstance(jobs, Jobs):
-            jobs.store.close()
+        if isinstance(watch.jobs, Jobs):
+            watch.jobs.store.close()

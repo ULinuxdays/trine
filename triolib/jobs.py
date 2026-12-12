@@ -58,6 +58,22 @@ class BudgetReserved(OverBudget):
     """Nothing is left to hand out: the rest of the ceiling is reserved by active jobs."""
 
 
+def _work_folder(cwd) -> str:
+    try:
+        path = os.path.abspath(cwd or os.getcwd())
+    except FileNotFoundError:
+        raise TrioError("the current folder no longer exists; "
+                        "cd to another folder or pass --cwd") from None
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        name = os.fsencode(path).decode("utf-8", "replace")
+        raise TrioError(f"cannot work in {name}: the folder's name is not valid UTF-8") from None
+    if not os.path.isdir(path):
+        raise TrioError(f"no such folder {path}")
+    return path
+
+
 class Jobs:
     def __init__(self, store=None, config=None, spawn=spawn_runner, depth=0):
         self.store = store or Store()
@@ -116,9 +132,7 @@ class Jobs:
         self._refuse_workers()
         fields = team.run_fields(self.config, mode, spend, caller=caller, manager=manager,
                                  workers=workers, cap=cap)
-        cwd = os.path.abspath(cwd or os.getcwd())
-        if not os.path.isdir(cwd):
-            raise TrioError(f"no such folder {cwd}")
+        cwd = _work_folder(cwd)
         for tool in team.seats(fields["flow"], fields["manager"], fields["workers"]):
             program = self.config["tools"][tool]["bin"]
             if shutil.which(program) is None:

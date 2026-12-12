@@ -359,6 +359,11 @@ class CancelNoteTests(McpTestCase):
 
 
 class BadInputTests(McpTestCase):
+    def test_huge_wait(self):
+        self.assertEqual(self.refused("wait", {"jobs": ["j9"], "seconds": 10**400}),
+                         "no such job j9")
+
+
     def test_ids_with_digits_that_are_not_ascii(self):
         self.run_and_job()
         self.assertEqual(self.refused("status", {"run": "r²"}), "no such run r²")
@@ -459,6 +464,16 @@ class WorkerTests(McpTestCase):
 
 
 class BoardTests(McpTestCase):
+    def test_since_limit(self):
+        self.ok("team_start", {"mode": "lead"})
+        for value in (10**20, 1e300, 10**400):
+            with self.subTest(value=value):
+                text = self.refused("board_read", {"run": "r1", "since": value})
+                self.assertEqual(text, "argument 'since' must be 9223372036854775807 or less")
+        text = self.ok("board_read", {"run": "r1", "since": 2**63 - 1})
+        self.assertEqual(json.loads(text)["messages"], [])
+
+
     def test_post_and_read(self):
         self.ok("team_start", {"mode": "lead"})
         self.assertEqual(self.ok("board_post", {"run": "r1", "body": "a", "to": "claude"}),
@@ -545,6 +560,90 @@ class DayCeilingTests(McpTestCase):
         self.assertEqual(self.refused("reply", {"job": "j1", "message": "more"}),
                          self.REFUSAL.format(500))
         self.assertEqual(len(self.store.list_jobs("r1")), 2)
+
+
+class ConfigReloadTests(McpTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("triolib.jobs.usage_period", return_value=(datetime.date.max, 0.0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.store.create_run(cwd=str(self.tmp), task="t")
+        self.store.create_job(run_id="r1", tool="codex", role="worker", tier="low",
+                              status="done", usage=Usage(500, 0, 0))
+
+    def rewrite(self, text, same_time=False):
+        stamp = self.config_file.stat().st_mtime_ns
+        self.write_config(top_toml=text)
+        if not same_time:
+            stamp += 10**9
+        os.utime(self.config_file, ns=(stamp, stamp))
+
+    def session(self, *changes, name="team_start"):
+        def requests():
+            args = {"mode": "pair"} if name == "team_start" else {}
+            for i, change in enumerate(changes):
+                if change:
+                    change()
+                yield json.dumps({"id": i, "method": "tools/call",
+                                  "params": {"name": name, "arguments": args}}).encode()
+
+        out = io.BytesIO()
+        with contextlib.redirect_stderr(io.StringIO()):
+            serve(requests(), out)
+        return [json.loads(line)["result"] for line in out.getvalue().splitlines()]
+
+    def test_added_and_raised_ceiling(self):
+        first, limited, raised = self.session(
+            None, lambda: self.rewrite("day_ceiling = 500", same_time=True),
+            lambda: self.rewrite("day_ceiling = 600"))
+        self.assertFalse(first["isError"])
+        self.assertTrue(limited["isError"])
+        self.assertEqual(limited["content"][0]["text"], DayCeilingTests.REFUSAL.format(500))
+        self.assertFalse(raised["isError"])
+
+    def test_bad_config_warns_until_fixed(self):
+        self.rewrite("day_ceiling = 500")
+        bad, still_bad, fixed = self.session(lambda: self.rewrite("wait_seconds = -1"),
+                                             None, lambda: self.rewrite("day_ceiling = 600"))
+        for result in (bad, still_bad):
+            self.assertTrue(result["isError"])
+            answer, warning = result["content"]
+            self.assertEqual(answer["text"], DayCeilingTests.REFUSAL.format(500))
+            self.assertEqual(warning, {"type": "text", "text": f"warning: {self.config_file}: "
+                                      "wait_seconds: must be a number above 0 and at most 604800; "
+                                      "the last config that loaded is still in use"})
+        self.assertFalse(fixed["isError"])
+        self.assertEqual(len(fixed["content"]), 1)
+
+    def test_initially_broken(self):
+        self.rewrite("wait_seconds = -1")
+        bad, fixed = self.session(None, lambda: self.rewrite(""))
+        self.assertTrue(bad["isError"])
+        self.assertFalse(fixed["isError"])
+
+    def test_unchanged_config_read_once(self):
+        with mock.patch("triolib.mcp_server.load_config", wraps=load_config) as load:
+            self.session(None, None, name="status")
+        load.assert_called_once()
+
+    def test_temporary_stat_error_clears(self):
+        info = self.config_file.stat()
+        stamp = (info.st_mtime_ns, info.st_size)
+        with mock.patch("triolib.mcp_server._stamp",
+                        side_effect=[stamp, PermissionError("unreadable"), stamp]):
+            bad, fixed = self.session(None, None, name="status")
+        self.assertFalse(bad["isError"])
+        self.assertIn("unreadable", bad["content"][1]["text"])
+        self.assertEqual(len(fixed["content"]), 1)
+
+    def test_deleted_config_uses_defaults(self):
+        self.rewrite("weights.codex = 2")
+        results = self.session(None, self.config_file.unlink, name="status")
+        for result, used in zip(results, [1000, 500], strict=True):
+            self.assertFalse(result["isError"])
+            answer, = result["content"]
+            self.assertEqual(json.loads(answer["text"].splitlines()[0])["runs"][0]["used"], used)
 
 
 class FailureTests(McpTestCase):

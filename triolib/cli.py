@@ -56,7 +56,7 @@ def _run_status(jobs: Jobs, run_id: str) -> dict:
 # -- run
 
 
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
 def _ignore_stop_signals() -> None:
@@ -70,9 +70,20 @@ def _interrupt(signum, frame):
 
 
 def _silence_stdout() -> None:
+    _silence(sys.stdout)
+
+
+def _complain(line) -> None:
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except OSError:
+        _silence(sys.stderr)
+
+
+def _silence(stream) -> None:
     """The reader went away: send what is still buffered to /dev/null so exit stays quiet."""
     try:
-        fd = sys.stdout.fileno()
+        fd = stream.fileno()
     except (AttributeError, OSError, ValueError):   # no file behind it: nothing to redirect
         return
     devnull = os.open(os.devnull, os.O_WRONLY)
@@ -88,7 +99,6 @@ def cmd_run(jobs: Jobs, args) -> int:
         raise TrioError("the task is empty; say what the team should do")
     cap = None if args.cap is None else parse_tokens(args.cap)
     workers = [w.strip() for w in args.workers.split(",") if w.strip()] if args.workers else None
-    cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
     saved, run = {}, None
     # Read before any handler is installed: under `nohup` SIGHUP arrives ignored, and stays so.
@@ -100,7 +110,7 @@ def cmd_run(jobs: Jobs, args) -> int:
         # Hold stop signals until the run exists, so one cannot leave it behind unstopped.
         signal.pthread_sigmask(signal.SIG_BLOCK, stops)
         try:
-            run = jobs.start_run(args.mode, args.spend, cwd=cwd, task=task,
+            run = jobs.start_run(args.mode, args.spend, cwd=args.cwd, task=task,
                                  manager=args.manager, workers=workers, cap=cap)
         finally:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
@@ -131,12 +141,14 @@ def cmd_run(jobs: Jobs, args) -> int:
             return EXIT_INTERRUPTED
         _stop_interrupted(jobs, run["id"])
         return EXIT_INTERRUPTED
-    except BrokenPipeError:   # e.g. `trio run … | head -1`: stop the run, say nothing more
+    except OSError as e:
         _ignore_stop_signals()
         if run is not None:
             _stop_and_wait(jobs, run["id"])
-        _silence_stdout()
-        return EXIT_STOPPED
+        if isinstance(e, BrokenPipeError):
+            _silence_stdout()
+            return EXIT_STOPPED
+        raise
     except BaseException:   # never leave jobs spending behind an unexpected error
         _ignore_stop_signals()
         if run is not None:
@@ -360,38 +372,47 @@ def _replace_unencodable(stream) -> None:
         reconfigure(errors="replace")
 
 
-def main(argv: "list[str] | None" = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        _replace_unencodable(stream)
+def _dispatch(argv) -> int:
     try:
         asked = sys.argv[1:] if argv is None else argv
         args = _parser(help_names=any(a in ("-h", "--help") for a in asked)).parse_args(argv)
     except SystemExit as e:   # usage errors and --help/--version
         return e.code if isinstance(e.code, int) else EXIT_ERROR
+    if hasattr(args, "plain"):
+        code = args.plain(args)
+    else:
+        if hasattr(args, "check"):   # arguments that need no store are checked first
+            args.check(args)
+        jobs = _jobs()
+        try:
+            code = args.handler(jobs, args)
+        finally:
+            jobs.store.close()
+    return code
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        _replace_unencodable(stream)
     try:
-        if hasattr(args, "plain"):
-            code = args.plain(args)
-        else:
-            if hasattr(args, "check"):   # arguments that need no store are checked first
-                args.check(args)
-            jobs = _jobs()
-            try:
-                code = args.handler(jobs, args)
-            finally:
-                jobs.store.close()
+        code = _dispatch(argv)
         sys.stdout.flush()   # so a closed pipe shows up here, not as noise at exit
         return code
     except StateError as e:
-        print(f"trio: {e}", file=sys.stderr)
+        _complain(f"trio: {e}")
         return EXIT_STOPPED
     except (TrioError, ConfigError) as e:
-        print(f"trio: {e}", file=sys.stderr)
+        _complain(f"trio: {e}")
         return EXIT_ERROR
     except sqlite3.Error as e:   # a damaged database, or a lock held past the busy timeout
-        print(f"trio: the state database could not be used ({e})", file=sys.stderr)
+        _complain(f"trio: the state database could not be used ({e})")
         return EXIT_STOPPED
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     except BrokenPipeError:   # e.g. `trio status | head -1`
         _silence_stdout()
         return EXIT_DONE
+    except OSError as e:
+        _silence_stdout()
+        _complain(f"trio: {e.strerror or e}")
+        return EXIT_STOPPED

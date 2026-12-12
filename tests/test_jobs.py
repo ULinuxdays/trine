@@ -39,6 +39,27 @@ class JobsTestCase(TrioTestCase):
 
 
 class StartTests(JobsTestCase):
+    def test_work_folder_deleted(self):
+        gone = self.tmp / "gone"
+        gone.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(gone)
+        gone.rmdir()
+        with self.assertRaises(TrioError) as error:
+            self.jobs.start_run("pair")
+        self.assertEqual(str(error.exception), "the current folder no longer exists; "
+                         "cd to another folder or pass --cwd")
+        self.assertEqual(self.store.list_runs(), [])
+
+    def test_work_folder_invalid_encoding(self):
+        bad = os.fsencode(self.tmp) + b"/caf\xe9"
+        os.mkdir(bad)
+        with self.assertRaises(TrioError) as error:
+            self.jobs.start_run("pair", cwd=os.fsdecode(bad))
+        self.assertEqual(str(error.exception), f"cannot work in {self.tmp}/caf�: "
+                         "the folder's name is not valid UTF-8")
+        self.assertEqual(self.store.list_runs(), [])
+
     def test_finish_run(self):
         self.jobs.start_run("pair")
         run = self.jobs.finish_run("r1")
