@@ -327,8 +327,9 @@ class FlowTests(CliTestCase):
         self.assertNotIn("estimated", lines[-1])   # replies to Codex are metered, not guessed
 
     def test_lead(self):
-        plan = {"tasks": [{"tool": "codex", "task": "part A"},
-                          {"tool": "antigravity", "task": "part B"}], "notes": ""}
+        plan = {"done": False, "summary": "", "followups": [],
+                "new_tasks": [{"tool": "codex", "task": "part A"},
+                              {"tool": "antigravity", "task": "part B"}]}
         out, jobs = self.run_flow("lead", [
             answer("fixed A", structured={"done": True, "summary": "all built",
                                           "followups": [], "new_tasks": []}),
@@ -345,10 +346,17 @@ class FlowTests(CliTestCase):
                                 ("j6", "claude", "manager", "done")])
         self.assert_done(out, "all built")
         self.assertIn("j4 review: 1 follow-ups, 0 new tasks", out.stdout.splitlines())
+        schemas = []
+        for call in self.calls():
+            if call["tool"] == "claude" and "--json-schema" in call["argv"]:
+                schemas.append(call["argv"][call["argv"].index("--json-schema") + 1])
+        self.assertEqual(len(schemas), 3)   # the plan and two reviews
+        self.assertEqual(len(set(schemas)), 1, schemas)
 
     def test_lead_keeps_tasks_on_the_team(self):
-        plan = {"tasks": [{"tool": "antigravity", "task": "part A"},
-                          {"tool": "claude", "task": "part B"}], "notes": ""}
+        plan = {"done": False, "summary": "", "followups": [],
+                "new_tasks": [{"tool": "antigravity", "task": "part A"},
+                              {"tool": "claude", "task": "part B"}]}
         os.environ["FAKE_REPLIES"] = json.dumps([
             answer("Your workers have finished", structured={
                 "done": True, "summary": "all built", "followups": [], "new_tasks": []}),

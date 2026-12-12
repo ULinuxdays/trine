@@ -9,18 +9,7 @@ TASK_LIMIT = 30000     # bytes of task text
 CHECKED = ("A separate checker reviews your work when you finish, so do not arrange the "
            "checking yourself. Say what you did and how to check it.")
 
-PLAN_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "tasks": {"type": "array", "items": {
-            "type": "object",
-            "properties": {"tool": {"type": "string"}, "task": {"type": "string"}},
-            "required": ["tool", "task"], "additionalProperties": False}},
-        "notes": {"type": "string"},
-    },
-    "required": ["tasks", "notes"], "additionalProperties": False,
-}
-REVIEW_SCHEMA = {
+LEAD_SCHEMA = {   # the plan and every review: one answer format, one Claude prompt cache
     "type": "object",
     "properties": {
         "done": {"type": "boolean"},
@@ -259,10 +248,13 @@ class _Engine:
         plan = self.one(lambda: self.start(
             m, f"Plan this task as a list of jobs for your workers ({', '.join(workers)}). "
                f"Each job needs a tool and a self-contained task. Give at most "
-               f"{2 * len(workers)} jobs; more are dropped.\n\nThe task:\n{self.task}",
-            role="manager", schema=PLAN_SCHEMA))
+               f"{2 * len(workers)} jobs; more are dropped. List the jobs under `new_tasks`; "
+               "set `done` to false and leave `summary` and `followups` empty."
+               f"\n\nThe task:\n{self.task}",
+            role="manager", schema=LEAD_SCHEMA))
         structured = plan.get("structured")
-        tasks = self.clean_tasks(structured.get("tasks") if isinstance(structured, dict) else None)
+        tasks = self.clean_tasks(structured.get("new_tasks") if isinstance(structured, dict)
+                                 else None)
         if not tasks:
             raise _Stop("manager returned no tasks")
         threads = {}    # first job id of a worker thread -> its newest job
@@ -317,7 +309,7 @@ class _Engine:
             plan_id, f"Your workers have finished. Here are the results.\n\n{shown}\n\n"
                      "Say whether the task is done and give a summary. To have a worker continue, "
                      "list a follow-up naming its job id; to assign more work, list new tasks.",
-            REVIEW_SCHEMA))
+            LEAD_SCHEMA))
         r = job.get("structured")
         if not isinstance(r, dict) or not isinstance(r.get("done"), bool):
             raise _Stop("manager returned no review")

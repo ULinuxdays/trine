@@ -4,8 +4,8 @@ import unittest
 from helpers import TrioTestCase
 from triolib.config import load_config
 from triolib.team import run_fields
-from triolib.engine import (PLAN_SCHEMA, REVIEW_SCHEMA, VERDICT_SCHEMA, cut, cut_bytes,
-                            run_mode)
+from triolib import engine
+from triolib.engine import LEAD_SCHEMA, VERDICT_SCHEMA, cut, cut_bytes, run_mode
 from triolib.jobs import BudgetReserved, CeilingReached, TrioError
 
 
@@ -222,7 +222,8 @@ class BoardFlagTests(unittest.TestCase):
 
 
 def plan(*tasks):
-    return job("plan", structured={"tasks": [{"tool": t, "task": x} for t, x in tasks], "notes": ""})
+    return job("plan", structured={"done": False, "summary": "", "followups": [],
+                                   "new_tasks": [{"tool": t, "task": x} for t, x in tasks]})
 
 
 def review(done=True, summary="all good", followups=(), new_tasks=()):
@@ -234,12 +235,12 @@ class LeadTests(unittest.TestCase):
     def test_plan_run_review(self):
         script = [plan(("codex", "a"), ("antigravity", "b")), job("ra"), job("rb"), review()]
         fake, r, _ = go("lead", script)
-        self.assertIs(fake.calls[0]["schema"], PLAN_SCHEMA)
+        self.assertIs(fake.calls[0]["schema"], LEAD_SCHEMA)
         self.assertEqual(shape(fake)[:3], [("start", "claude", "manager"), ("start", "codex", "worker"),
                                            ("start", "antigravity", "worker")])
         self.assertEqual((fake.calls[1]["text"], fake.calls[2]["text"]), ("a", "b"))
         rv = fake.calls[3]
-        self.assertEqual((rv["method"], rv["job"], rv["schema"]), ("reply", "j1", REVIEW_SCHEMA))
+        self.assertEqual((rv["method"], rv["job"], rv["schema"]), ("reply", "j1", LEAD_SCHEMA))
         for part in ("j2", "ra", "j3", "rb", "done"):
             self.assertIn(part, rv["text"])
         self.assertEqual(r, {"status": "done", "summary": "all good", "reason": None})
@@ -319,8 +320,35 @@ class LeadTests(unittest.TestCase):
             "\nUnresolved: the manager still wanted 1 follow-ups and 0 new tasks "
             "when the review rounds ran out"))
 
+    def test_plan_prompt(self):
+        fake, _, _ = go("lead", [plan(("codex", "a")), job("ra"), review()])
+        self.assertEqual(
+            fake.calls[0]["text"],
+            "Plan this task as a list of jobs for your workers (codex, antigravity). Each job "
+            "needs a tool and a self-contained task. Give at most 4 jobs; more are dropped. "
+            "List the jobs under `new_tasks`; set `done` to false and leave `summary` and "
+            "`followups` empty.\n\nThe task:\nthe task")
+
+    def test_plan_reads_only_new_tasks(self):
+        done_plan = job("plan", structured={"done": True, "summary": "ignored",
+                                            "followups": [{"job": "j1", "message": "m"}],
+                                            "new_tasks": [{"tool": "codex", "task": "a"}]})
+        fake, r, _ = go("lead", [done_plan, job("ra"), review(summary="final")])
+        self.assertEqual([(c["method"], c.get("tool"), c["text"]) for c in fake.calls[1:2]],
+                         [("start", "codex", "a")])
+        self.assertEqual(fake.calls[2]["method"], "reply")
+        self.assertEqual(r, {"status": "done", "summary": "final", "reason": None})
+
+    def test_plan_with_the_old_tasks_key_has_no_tasks(self):
+        old = job("p", structured={"tasks": [{"tool": "codex", "task": "a"}], "notes": ""})
+        fake, r, _ = go("lead", [old])
+        self.assertEqual((r["status"], r["reason"]), ("stopped", "manager returned no tasks"))
+        self.assertEqual(len(fake.calls), 1)
+
     def test_no_tasks(self):
-        for p in (job("p", structured=None), job("p", structured={"tasks": [], "notes": ""})):
+        for p in (job("p", structured=None),
+                  job("p", structured={"done": False, "summary": "", "followups": [],
+                                       "new_tasks": []})):
             fake, r, _ = go("lead", [p])
             self.assertEqual(r["status"], "stopped")
             self.assertEqual(r["reason"], "manager returned no tasks")
@@ -702,8 +730,21 @@ class SchemaTests(unittest.TestCase):
         elif schema.get("type") == "array":
             self.check(schema["items"])
 
+    def test_lead_schema(self):
+        pair = lambda a, b: {"type": "array", "items": {
+            "type": "object", "properties": {a: {"type": "string"}, b: {"type": "string"}},
+            "required": [a, b], "additionalProperties": False}}
+        self.assertEqual(LEAD_SCHEMA, {
+            "type": "object",
+            "properties": {"done": {"type": "boolean"}, "summary": {"type": "string"},
+                           "followups": pair("job", "message"), "new_tasks": pair("tool", "task")},
+            "required": ["done", "summary", "followups", "new_tasks"],
+            "additionalProperties": False})
+        self.assertFalse(hasattr(engine, "PLAN_SCHEMA"))
+        self.assertFalse(hasattr(engine, "REVIEW_SCHEMA"))
+
     def test_schemas(self):
-        for s in (PLAN_SCHEMA, REVIEW_SCHEMA, VERDICT_SCHEMA):
+        for s in (LEAD_SCHEMA, VERDICT_SCHEMA):
             self.assertEqual(json.loads(json.dumps(s)), s)
             self.check(s)
 
