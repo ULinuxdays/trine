@@ -78,6 +78,10 @@ With skills off, jobs on Claude and Antigravity start without your skills and sl
 commands, which about halves what a Claude job costs to start (roughly 14k to 7k tokens).
 Set `skills = true` under `[spend.<level>]` to give them back.
 
+`day_ceiling` in the config sets a ceiling for all runs of a day together (0, the default,
+means none): once the day's total reaches it no run or job starts until midnight; jobs
+already running finish.
+
 ## Known limits
 
 - Inside a tool, the manager's own tokens are not metered or controlled by trio: only the
@@ -85,8 +89,9 @@ Set `skills = true` under `[spend.<level>]` to give them back.
 - All workers share the working folder. trio asks the manager to give them separate
   files, but does not enforce it.
 - A job over its budget is stopped only as promptly as its tool reports usage.
-- The first Claude job after about an hour without one costs about 18k tokens more than
-  the next ones: Claude Code writes its prompt cache then, and trio counts cache writes.
+- A Claude job costs about 18k tokens more when no job like it ran in the last hour or so: Claude
+  Code writes its prompt cache then, and trio counts cache writes. A job with another answer
+  format pays it separately, so a `lead` manager uses one format for its plan and its reviews.
 - A read-only job (a checker, a council answer) can run commands only on Codex. Claude
   refuses them and carries on; Antigravity refuses what nobody is there to approve. trio
   tells the worker so, and if a call is refused anyway it asks once more for an answer. To

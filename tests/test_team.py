@@ -114,7 +114,7 @@ class ReadmeTests(unittest.TestCase):
         want = ("When you don't name the workers, Codex takes the checker's seat in `relay` "
                 "and `pair` if it is on the team: its read-only sandbox can still run tests.")
         self.assertIn(want, " ".join(text.split()))
-        self.assertLess(len(text.splitlines()), 110)
+        self.assertLess(len(text.splitlines()), 115)
 
 
 class RunFieldsTests(TrioTestCase):

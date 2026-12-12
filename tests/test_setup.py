@@ -696,7 +696,7 @@ class SkillTests(SetupTestCase):
 class ReadmeTests(SetupTestCase):
     def test_readme(self):
         text = (REPO / "README.md").read_text()
-        self.assertLess(len(text.splitlines()), 110)
+        self.assertLess(len(text.splitlines()), 115)
         for word in ("./trio setup", "trio doctor", "trio setup --remove", "trio run",
                      "trio status", "trio log", "trio stop", "trio cap"):
             self.assertIn(word, text)
@@ -748,9 +748,17 @@ class ReadmeTests(SetupTestCase):
         self.assertIn("trio usage             # tokens trio's jobs used per day, last 7 days "
                       "(--days N)", text)
         self.assertIn(
-            "- The first Claude job after about an hour without one costs about 18k tokens "
-            "more than the next ones: Claude Code writes its prompt cache then, and trio "
-            "counts cache writes.", limits)
+            "- A Claude job costs about 18k tokens more when no job like it ran in the last "
+            "hour or so: Claude Code writes its prompt cache then, and trio counts cache "
+            "writes. A job with another answer format pays it separately, so a `lead` manager "
+            "uses one format for its plan and its reviews.", limits)
+        self.assertNotIn("The first Claude job after about an hour", text)
+        spend = " ".join(text.split("## Spend levels")[1].split("\n## ")[0].split())
+        self.assertTrue(spend.endswith(
+            "Set `skills = true` under `[spend.<level>]` to give them back. `day_ceiling` in "
+            "the config sets a ceiling for all runs of a day together (0, the default, means "
+            "none): once the day's total reaches it no run or job starts until midnight; jobs "
+            "already running finish."), spend)
         self.assertIn("trio cap r7 2M         # raise the ceiling of a run an agent is still "
                       "driving (0 for none)", text)
         for line in (
@@ -804,10 +812,22 @@ class DesignDocTests(SetupTestCase):
                 "- **Codex probes the server** with `resources/list` (its `list_mcp_resources` "
                 "tool); trio answers with an empty list.",
                 "- **Real runs with skills off** (`low`): `pair` 23k tokens (30k before) and "
-                "`lead` 22k (43k before). The first Claude job after about an hour without one "
-                "cost about 18k more (a `lead` run right after the change cost 58k): Claude Code "
-                "writes its prompt cache then, and trio counts cache writes as fresh input.",
-                "- The first Claude job after about an hour without one costs about 18k tokens "
-                "more than the next ones: Claude Code writes its prompt cache then, and trio "
-                "counts cache writes."):
+                "`lead` 22k (43k before). A Claude job cost about 18k more when no job like it "
+                "had run in the last hour or so (a `lead` run right after the change cost 58k): "
+                "Claude Code writes its prompt cache then, and trio counts cache writes as fresh "
+                "input; the plan and the reviews of a lead run used to have two answer formats "
+                "and paid this twice.",
+                "- A Claude job costs about 18k tokens more when no job like it ran in the last "
+                "hour or so: Claude Code writes its prompt cache then, and trio counts cache "
+                "writes. A job with another answer format pays it separately, so a `lead` manager "
+                "uses one format for its plan and its reviews.",
+                "- `day_ceiling` in the config sets a ceiling for all runs of a day together (0, "
+                "the default, means none): once the day's total reaches it no run or job starts "
+                "until midnight; jobs already running finish. It counts the jobs created since "
+                "local midnight as `trio usage` does, and is checked when a run starts and when "
+                "a job is admitted."):
             self.assertIn(line, flat)
+        self.assertNotIn("The first Claude job after about an hour", flat)
+        rules = " ".join(flat.split("**Ceiling rules**")[1].split("**What the meter counts**")[0]
+                         .split())
+        self.assertIn("- `day_ceiling` in the config", rules)

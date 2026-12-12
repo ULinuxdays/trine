@@ -134,9 +134,11 @@ Consequences for the build:
   Antigravity the same option took 2.8k to 2.2k. So the `low` and `medium` levels
   start jobs without skills.
 - **Real runs with skills off** (`low`): `pair` 23k tokens (30k before) and
-  `lead` 22k (43k before). The first Claude job after about an hour without one
-  cost about 18k more (a `lead` run right after the change cost 58k): Claude Code
-  writes its prompt cache then, and trio counts cache writes as fresh input.
+  `lead` 22k (43k before). A Claude job cost about 18k more when no job like it
+  had run in the last hour or so (a `lead` run right after the change cost 58k):
+  Claude Code writes its prompt cache then, and trio counts cache writes as fresh
+  input; the plan and the reviews of a lead run used to have two answer formats
+  and paid this twice.
 
 ## Approaches considered
 
@@ -232,6 +234,11 @@ Each level also says whether jobs may use the tool's skills and slash commands
   it, with a per-job time limit (default 30 minutes) as backstop. Its edits
   stay in the folder, its session is kept, and it is marked "stopped over cap"
   so the manager or you can continue it with `reply` once there is room.
+- `day_ceiling` in the config sets a ceiling for all runs of a day together
+  (0, the default, means none): once the day's total reaches it no run or job
+  starts until midnight; jobs already running finish. It counts the jobs created
+  since local midnight as `trio usage` does, and is checked when a run starts
+  and when a job is admitted.
 
 **What the meter counts**
 - Per job it records fresh input, cached input and output tokens as each tool
@@ -316,9 +323,10 @@ restriction on `delegate`.
 - A `trio run` that stops at its ceiling cannot be continued: start it again
   with a higher `--cap`. `trio cap` is for a run an agent inside a tool is
   still driving.
-- The first Claude job after about an hour without one costs about 18k tokens
-  more than the next ones: Claude Code writes its prompt cache then, and trio
-  counts cache writes.
+- A Claude job costs about 18k tokens more when no job like it ran in the last
+  hour or so: Claude Code writes its prompt cache then, and trio counts cache
+  writes. A job with another answer format pays it separately, so a `lead`
+  manager uses one format for its plan and its reviews.
 - A run driven from inside a tool is never marked done: `trio status` shows it
   `idle` once its jobs have finished.
 
