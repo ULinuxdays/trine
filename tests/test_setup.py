@@ -824,7 +824,8 @@ class ReadmeTests(SetupTestCase):
             "Set `skills = true` under `[spend.<level>]` to give them back. `day_ceiling` in "
             "the config sets a ceiling for all runs of a day together (0, the default, means "
             "none): once the day's total reaches it no run or job starts until midnight; jobs "
-            "already running finish."), spend)
+            "already running finish. Codex reports usage only at a job's end: one stopped "
+            "earlier counts as its cap or, if larger, its prompt's estimate."), spend)
         self.assertIn("trio cap r7 2M         # raise the ceiling of a run an agent is still "
                       "driving (0 for none)", text)
         for line in (

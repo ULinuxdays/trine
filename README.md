@@ -38,8 +38,6 @@ the folder.
 
 ## From inside Claude Code, Codex or Antigravity
 
-Say it in plain words, for example:
-
 > use trio, lead mode, low spend: add dark mode to the settings page
 
 The agent you are talking to becomes the manager. It starts a run, hands jobs to the
@@ -78,9 +76,9 @@ With skills off, jobs on Claude and Antigravity start without your skills and sl
 commands, which about halves what a Claude job costs to start (roughly 14k to 7k tokens).
 Set `skills = true` under `[spend.<level>]` to give them back.
 
-`day_ceiling` in the config sets a ceiling for all runs of a day together (0, the default,
-means none): once the day's total reaches it no run or job starts until midnight; jobs
-already running finish.
+`day_ceiling` in the config sets a ceiling for all runs of a day together (0, the default, means none): once
+the day's total reaches it no run or job starts until midnight; jobs already running finish. Codex reports
+usage only at a job's end: one stopped earlier counts as its cap or, if larger, its prompt's estimate.
 
 ## Known limits
 
@@ -103,6 +101,8 @@ already running finish.
   its jobs have finished.
 - Workers are kept from starting teams by their environment and their place in the process
   tree; a worker that detaches itself from both is not caught.
+- When a job ends, trio also stops whatever the tool started that still carries the job's
+  marker in its environment, but it misses processes started with a cleaned environment.
 
 ## Uninstall
 

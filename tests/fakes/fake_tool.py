@@ -7,7 +7,8 @@ FAKE_STDERR and FAKE_MCP_LIST tune the call; management commands (mcp, auth,
 login, usage, --version) honour FAKE_EXIT and FAKE_STDERR too. Codex gives each new
 `exec` its own session and reports a session's running total on `exec resume`, as the real
 one does (kept in a file beside FAKE_LOG). FAKE_GRANDCHILD=<seconds> first
-starts a detached child (own session) that inherits stdout and sleeps that long;
+starts a detached child (own session) that inherits stdout and sleeps that long.
+FAKE_CLEAN_ENV removes the job marker from that child.
 FAKE_STUBBORN_CHILD=<seconds> starts a child in the tool's own process group that ignores
 SIGTERM and sleeps that long; FAKE_LINGER=<seconds> sleeps after the last line before
 exiting. Every call is logged to FAKE_LOG.
@@ -20,6 +21,7 @@ FAKE_EXIT says (FAKE_STDERR is still written), so FAKE_EXIT reaches only the cal
 import fcntl
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -233,17 +235,34 @@ def main(tool, args):
         reply = pick_reply(prompt_of(tool, args))
         lines = [json.dumps(e) for e in EVENTS[tool](reply, f"fake-{tool}-1")]
 
+    def record_child(child):
+        # Zombies no longer have an environ. Keep their pids for test cleanup.
+        if os.environ.get("FAKE_LOG"):
+            with open(os.environ["FAKE_LOG"] + ".children", "a") as f:
+                print(child.pid, file=f)
+
     if os.environ.get("FAKE_STUBBORN_CHILD"):
-        subprocess.Popen([sys.executable, "-c", "import signal, sys, time; "
-                          "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                          "print('ready', flush=True); time.sleep(float(sys.argv[1]))",
-                          os.environ["FAKE_STUBBORN_CHILD"], "fake-stubborn"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).stdout.readline()
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import signal, sys, time; "
+             "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+             "print('ready', flush=True); time.sleep(float(sys.argv[1]))",
+             os.environ["FAKE_STUBBORN_CHILD"], "fake-stubborn"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        record_child(child)
+        with child.stdout as ready:
+            if not select.select([ready], [], [], 5)[0] or not os.read(ready.fileno(), 6):
+                raise RuntimeError("stubborn child did not install its signal handler")
 
     if os.environ.get("FAKE_GRANDCHILD"):
-        subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[1]))",
-                          os.environ["FAKE_GRANDCHILD"], "fake-grandchild"],
-                         stdin=subprocess.DEVNULL, start_new_session=True)
+        env = os.environ.copy()
+        if env.get("FAKE_CLEAN_ENV"):
+            env.pop("TRIO_JOB", None)
+            env.pop("TRIO_HOME", None)
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[1]))",
+             os.environ["FAKE_GRANDCHILD"], "fake-grandchild"],
+            stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+        record_child(child)
 
     delay = float(os.environ.get("FAKE_DELAY") or 0)
     for line in lines:

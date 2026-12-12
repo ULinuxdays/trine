@@ -9,6 +9,7 @@ from . import team
 from .adapters import get_adapter
 from .config import TIERS, TOOLS, canonical_tool, fmt_tokens, load_config, parse_tokens
 from .context import is_runner
+from .leftovers import kill_leftovers
 from .runner import spawn_runner
 from .store import ACTIVE, TERMINAL, Store
 from .usage import Usage
@@ -312,12 +313,13 @@ class Jobs:
                 return job
             if job["status"] == "queued" or not is_runner(job["pid"], job_id):
                 # A queued job's runner sees the change and never claims it.
+                kill_leftovers(job_id, self.store.path.parent.resolve())
                 self.store.update_job(job_id, status="cancelled", finished=time.time())
                 return self.store.get_job(job_id)
         try:
             os.kill(job["pid"], signal.SIGTERM)   # the runner marks the job cancelled
-        except ProcessLookupError:   # it ended just now; the sweep settles its job
-            pass
+        except ProcessLookupError:   # it ended between the check and the signal
+            self._sweep([job])
         return self.store.get_job(job_id)
 
     def _sweep(self, jobs: list) -> None:
@@ -330,6 +332,7 @@ class Jobs:
             with self.store.transaction():   # the runner may have finished meanwhile
                 fresh = self.store.get_job(job["id"])
                 if fresh["status"] in ACTIVE and fresh["pid"] == job["pid"]:
+                    kill_leftovers(job["id"], self.store.path.parent.resolve())
                     self.store.update_job(job["id"], status="failed", finished=time.time(),
                                           error="runner exited unexpectedly")
 

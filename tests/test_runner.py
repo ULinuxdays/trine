@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import sqlite3
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ from triolib.store import Store
 from triolib.usage import Usage
 
 REPO = Path(__file__).resolve().parent.parent
+CODEX_SESSION = "01a265b3-7bf7-7f21-9393-29023ebe3359"   # the session in codex-resume-schema.jsonl
 
 
 def wait_for(check, seconds):
@@ -83,6 +85,18 @@ class RunnerTestCase(TrioTestCase):
         self.config_file.write_text(
             self.config_file.read_text().replace(self.fake_bin(tool), str(path)))
 
+    def start_runner(self, job_id):
+        pid = spawn_runner(job_id)
+        self.addCleanup(self.stop_runner, pid)
+        return pid
+
+    def stop_runner(self, pid):
+        # spawn_runner's waiter reaps the process. Give it time even on a failed test.
+        proc = Path(f"/proc/{pid}")
+        if not wait_for(lambda: not proc.exists(), 1):
+            kill_quietly(pid)
+            self.assertTrue(wait_for(lambda: not proc.exists(), 5))
+
     def fakes_alive(self, kind=b"fake_tool.py"):
         """Pids of fake tools (or, with kind, their grandchildren) started by this test."""
         marker = f"FAKE_LOG={self.fake_log}".encode()
@@ -98,6 +112,55 @@ class RunnerTestCase(TrioTestCase):
             if marker in env and kind in cmdline and pid_alive(int(proc.name)):
                 found.append(int(proc.name))
         return found
+
+    def settle(self, job_id, status="failed", error="runner exited unexpectedly"):
+        """Settle a job as the sweep or `trio stop` in another process would."""
+        other = Store()
+        try:
+            other.update_job(job_id, status=status, error=error, finished=time.time())
+        finally:
+            other.close()
+
+    def adopt_orphans(self) -> bool:
+        """For this test the test process is a child subreaper: what a tool leaves behind
+        becomes its child when the tool ends, so the test can reap it rather than leave it to
+        init. Cleanups added after this run before it is undone. False without prctl."""
+        prctl = runner._load_prctl()   # Linux prctl option 36, for test cleanup only
+        if prctl is None or prctl(36, 1, 0, 0, 0) != 0:
+            return False
+        self.addCleanup(prctl, 36, 0, 0, 0, 0)
+        return True
+
+    def collect_fake_children(self):
+        if not self.adopt_orphans():
+            self.skipTest("cannot reap orphaned fakes")
+        self.addCleanup(self.reap_fakes)
+
+    def child_pids(self):
+        log = Path(str(self.fake_log) + ".children")
+        return [int(pid) for pid in log.read_text().splitlines()] if log.exists() else []
+
+    def reap_fakes(self):
+        self.assertEqual(self.kill_and_reap(self.child_pids()), [])
+
+    @staticmethod
+    def kill_and_reap(pids, seconds=5.0) -> "list[int]":
+        """SIGKILL these processes (this test's own fakes) and reap those that are this
+        process's children, within `seconds`. The pids still not reaped then."""
+        pending, deadline = set(pids), time.monotonic() + seconds
+        while pending and time.monotonic() < deadline:
+            for pid in list(pending):
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0]:
+                        pending.discard(pid)
+                    else:   # still our live child, so its pid cannot have been reused
+                        os.kill(pid, signal.SIGKILL)
+                except (ChildProcessError, ProcessLookupError):
+                    if not Path(f"/proc/{pid}").exists():
+                        pending.discard(pid)
+            if pending:
+                time.sleep(0.02)
+        return sorted(pending)
 
     def assert_no_fakes_left(self):
         self.assertTrue(wait_for(lambda: not self.fakes_alive(), 3), self.fakes_alive())
@@ -128,6 +191,15 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(call["env"]["TRIO_RUN"], "r1")
         self.assertEqual(call["env"]["TRIO_JOB"], "j1")
         self.assertEqual(call["env"]["TRIO_DEPTH"], "1")
+        self.assertEqual(call["env"]["TRIO_HOME"], str(self.home))
+
+    def test_default_state_folder_is_in_the_tool_environment(self):
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(paths, "state_home", return_value=self.home):
+            del os.environ["TRIO_HOME"]
+            self.assertEqual(run_job(self.job()), "done")
+        call = json.loads(self.fake_log.read_text())
+        self.assertEqual(call["env"]["TRIO_HOME"], str(self.home))
 
     def test_depth_increments(self):
         os.environ["TRIO_DEPTH"] = "1"
@@ -268,10 +340,10 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(notes_from("a\nNOTES FOR TEAMMATES:\nNone.Really"), "None.Really")
 
     def test_codex_resume_subtracts_parent_session_total(self):
-        parent = self.job(tool="codex", status="done", session_id="01a265b3",
+        parent = self.job(tool="codex", status="done", session_id=CODEX_SESSION,
                           session_total=Usage(2162, 24576, 67))
         schema = {"type": "object", "properties": {"filename": {"type": "string"}}}
-        child = self.job(tool="codex", parent=parent, session_id="01a265b3", schema=schema)
+        child = self.job(tool="codex", parent=parent, session_id=CODEX_SESSION, schema=schema)
         os.environ["FAKE_FIXTURE"] = str(FIXTURES / "codex-resume-schema.jsonl")
         self.assertEqual(run_job(child), "done")
         job = self.get(child)
@@ -280,19 +352,19 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(job["session_total"], Usage(16602, 24576, 83))
         self.assertEqual(json.loads(paths.schema_path(child).read_text()), schema)
         [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
-        self.assertEqual(call["argv"][:3], ["exec", "resume", "01a265b3"])
+        self.assertEqual(call["argv"][:3], ["exec", "resume", CODEX_SESSION])
         self.assertIn(str(paths.schema_path(child)), call["argv"])
 
     def test_codex_turn_without_usage_carries_the_session_total_forward(self):
         before = Usage(2162, 24576, 67)
-        parent = self.job(tool="codex", status="done", session_id="01a265b3",
+        parent = self.job(tool="codex", status="done", session_id=CODEX_SESSION,
                           session_total=before)
-        broken = self.job(tool="codex", parent=parent, session_id="01a265b3")
+        broken = self.job(tool="codex", parent=parent, session_id=CODEX_SESSION)
         (self.tmp / "empty").write_text("")
         os.environ.update(FAKE_FIXTURE=str(self.tmp / "empty"), FAKE_EXIT="1")
         self.assertEqual(run_job(broken), "failed")   # no turn.completed: nothing reported
         self.assertEqual(self.get(broken)["session_total"], before)
-        child = self.job(tool="codex", parent=broken, session_id="01a265b3")
+        child = self.job(tool="codex", parent=broken, session_id=CODEX_SESSION)
         os.environ.update(FAKE_FIXTURE=str(FIXTURES / "codex-resume-schema.jsonl"), FAKE_EXIT="0")
         self.assertEqual(run_job(child), "done")
         self.assertEqual(self.get(child)["usage"], Usage(14440, 0, 16))
@@ -300,7 +372,7 @@ class RunJobTests(RunnerTestCase):
     def test_codex_follow_up_after_a_reply_that_never_reported_is_charged_one_turn(self):
         before = Usage(2162, 24576, 67)
         self.store.update_run("r1", status="active", parallel=5)
-        first = self.job(tool="codex", status="done", session_id="01a265b3",
+        first = self.job(tool="codex", status="done", session_id=CODEX_SESSION,
                          session_total=before)
         jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
         dead = jobs.reply(first, "go on")["id"]   # its runner is gone: the sweep fails it
@@ -369,6 +441,83 @@ class RunJobTests(RunnerTestCase):
             self.assertEqual(self.get(ids[1])["session_total"], Usage(100, 0, 20), fail_on_notes)
             self.assertEqual(sum(jobs.counted(self.get(j)) for j in ids), 230, fail_on_notes)
 
+    def codex_turn(self, fixture, thread, fresh, output, text="ok"):
+        fixture.write_text("\n".join(json.dumps(e) for e in (
+            {"type": "thread.started", "thread_id": thread},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {"type": "turn.completed", "usage": {
+                "input_tokens": fresh, "cached_input_tokens": 0,
+                "output_tokens": output}})) + "\n")
+
+    def test_a_codex_reply_on_a_new_session_starts_its_total_again(self):
+        fixture = self.tmp / "fixture.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
+                              manager_tier="low")
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        self.codex_turn(fixture, "t1", 50000, 100)
+        first = jobs.start("r1", "codex", "first")["id"]
+        self.assertEqual(run_job(first), "done")
+        self.codex_turn(fixture, "t2", 1000, 10)   # asked to resume t1, answers on a new session
+        second = jobs.reply(first, "go on")["id"]
+        self.assertEqual(run_job(second), "done")
+        self.assertEqual(self.get(second)["session_id"], "t2")
+        self.assertEqual(self.get(second)["usage"], Usage(1000, 0, 10))
+        self.assertEqual(self.get(second)["session_total"], Usage(1000, 0, 10))
+        self.codex_turn(fixture, "t2", 3000, 30)   # the new session, resumed
+        third = jobs.reply(second, "and on")
+        self.assertEqual((third["session_id"], third["parent"]), ("t2", second))
+        self.assertEqual(run_job(third["id"]), "done")
+        self.assertEqual(self.get(third["id"])["usage"], Usage(2000, 0, 20))
+        self.assertEqual(self.get(third["id"])["session_total"], Usage(3000, 0, 30))
+
+    def test_a_codex_new_session_is_saved_with_its_total_even_if_the_job_then_fails(self):
+        fixture = self.tmp / "fixture.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
+                              manager_tier="low")
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        self.codex_turn(fixture, "t1", 50000, 100)
+        first = jobs.start("r1", "codex", "first")["id"]
+        self.assertEqual(run_job(first), "done")
+        self.codex_turn(fixture, "t2", 1000, 10, "ok\nNOTES FOR TEAMMATES:\nsee t2")
+        second = jobs.reply(first, "go on")["id"]
+        with mock.patch.object(Store, "post", side_effect=sqlite3.OperationalError("full")):
+            self.assertEqual(run_job(second), "failed")   # its end is never written
+        job = self.get(second)
+        self.assertEqual((job["session_id"], job["session_total"]), ("t2", Usage(1000, 0, 10)))
+        self.codex_turn(fixture, "t1", 52000, 120)   # the old session, resumed
+        third = jobs.reply(first, "and on")
+        self.assertEqual((third["session_id"], third["parent"]), ("t1", first))
+        self.assertEqual(run_job(third["id"]), "done")
+        self.assertEqual(self.get(third["id"])["usage"], Usage(2000, 0, 20))
+
+    def test_a_reply_whose_parent_moved_to_another_session_keeps_its_own_base(self):
+        # Queued on t1 while its parent still ran (the sweep had failed it); the parent then
+        # ended on a new session t2. The reply resumes t1: its base is t1's total.
+        fixture = self.tmp / "fixture.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        parent = self.job(tool="codex", status="failed", session_id="t2",
+                          session_total=Usage(1000, 0, 10))
+        reply = self.job(tool="codex", parent=parent, session_id="t1",
+                         session_total=Usage(50000, 0, 100))
+        self.codex_turn(fixture, "t1", 52000, 120)
+        self.assertEqual(run_job(reply), "done")
+        self.assertEqual(self.get(reply)["usage"], Usage(2000, 0, 20))
+        self.assertEqual(self.get(reply)["session_total"], Usage(52000, 0, 120))
+
+    def test_a_codex_new_session_that_reports_nothing_hands_on_no_base(self):
+        fixture = self.tmp / "fixture.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        parent = self.job(tool="codex", status="done", session_id="t1",
+                          session_total=Usage(50000, 0, 100))
+        fixture.write_text(json.dumps({"type": "thread.started", "thread_id": "t2"}) + "\n")
+        os.environ["FAKE_EXIT"] = "1"
+        child = self.job(tool="codex", parent=parent, session_id="t1")
+        self.assertEqual(run_job(child), "failed")
+        job = self.get(child)
+        self.assertEqual((job["session_id"], job["session_total"]), ("t2", Usage()))
+
     def test_after_the_lookup_the_runner_uses_the_stored_job_id(self):
         j = self.job()
         get_job = Store.get_job
@@ -388,15 +537,15 @@ class RunJobTests(RunnerTestCase):
 
     def test_codex_follow_up_that_never_started_keeps_the_session_total(self):
         before = Usage(2162, 24576, 67)
-        parent = self.job(tool="codex", status="done", session_id="01a265b3",
+        parent = self.job(tool="codex", status="done", session_id=CODEX_SESSION,
                           session_total=before)
         self.set_bin("codex", "/nonexistent/codex")
-        unstarted = self.job(tool="codex", parent=parent, session_id="01a265b3")
+        unstarted = self.job(tool="codex", parent=parent, session_id=CODEX_SESSION)
         self.assertEqual(run_job(unstarted), "failed")
         self.assertEqual(self.get(unstarted)["session_total"], before)
         self.config_file.write_text(
             self.config_file.read_text().replace("/nonexistent/codex", self.fake_bin("codex")))
-        child = self.job(tool="codex", parent=unstarted, session_id="01a265b3")
+        child = self.job(tool="codex", parent=unstarted, session_id=CODEX_SESSION)
         os.environ["FAKE_FIXTURE"] = str(FIXTURES / "codex-resume-schema.jsonl")
         self.assertEqual(run_job(child), "done")
         self.assertEqual(self.get(child)["usage"], Usage(14440, 0, 16))
@@ -864,16 +1013,13 @@ class ExitGraceTests(RunnerTestCase):
 
 
 class StopToolTests(RunnerTestCase):
-    def kill_stubborn(self):
-        for pid in self.fakes_alive(b"fake-stubborn"):
-            kill_quietly(pid)
-
     def test_stop_kills_a_child_that_ignores_sigterm(self):
         os.environ.update(FAKE_STUBBORN_CHILD="30", FAKE_DELAY="5")
-        self.addCleanup(self.kill_stubborn)
+        self.collect_fake_children()
         self.config(top="job_timeout_minutes = 0.01\n")   # 0.6 s
         self.assertEqual(run_job(self.job()), "timed_out")
-        self.assertEqual(self.fakes_alive(b"fake-stubborn"), [])
+        [child] = self.child_pids()
+        self.assertFalse(pid_alive(child))
 
 
 class ReapedToolTests(RunnerTestCase):
@@ -888,6 +1034,72 @@ class ReapedToolTests(RunnerTestCase):
                     mock.patch.object(runner, "stop_tool") as stop:
                 self.assertEqual(job.pump(proc), "cancelled")
             stop.assert_not_called()
+
+
+class SettledTests(RunnerTestCase):
+    """Something other than the runner settles a job whose tool is still running."""
+
+    def run_in_thread(self, job_id):
+        result = []
+        thread = threading.Thread(target=lambda: result.append(run_job(job_id)), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        return thread, result
+
+    def test_the_end_state_is_not_written_over_a_settled_one(self):
+        j = self.job()
+        real_take = runner._Job.take
+
+        def take(job, raw, log):
+            if job.state.text == "" and not getattr(job, "_settled_once", False):
+                job._settled_once = True
+                self.settle(j)
+            real_take(job, raw, log)
+        # The runner never notices on its own here: only the end state is under test.
+        with mock.patch.object(runner._Job, "take", take), \
+                mock.patch.object(runner, "SETTLED_CHECK_SECONDS", 3600):
+            self.assertEqual(run_job(j), "failed")
+        job = self.get(j)
+        self.assertEqual((job["status"], job["error"]), ("failed", "runner exited unexpectedly"))
+        self.assertEqual(job["usage"], Usage(100, 0, 10))   # what it spent is still booked
+        self.assertEqual(self.store.messages(self.run_row["id"]), [])
+
+    def test_the_error_path_does_not_write_over_a_settled_one(self):
+        j = self.job()
+
+        def boom(job):
+            self.settle(j, "cancelled", "cancelled")
+            raise RuntimeError("boom")
+        with mock.patch.object(runner._Job, "run", boom):
+            self.assertEqual(run_job(j), "cancelled")
+        job = self.get(j)
+        self.assertEqual((job["status"], job["error"]), ("cancelled", "cancelled"))
+
+    def test_the_error_path_settles_the_job_even_if_cleanup_fails(self):
+        j = self.job()
+        with mock.patch.object(runner._Job, "run", side_effect=RuntimeError("boom")), \
+                mock.patch.object(runner, "kill_leftovers", side_effect=UnicodeDecodeError(
+                    "utf-8", b"\xff", 0, 1, "invalid start byte")):
+            self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["error"], "runner error: boom")
+
+    def test_a_running_job_settled_elsewhere_stops_its_tool(self):
+        for status, error in (("failed", "runner exited unexpectedly"),
+                              ("cancelled", "cancelled")):
+            with self.subTest(status=status):
+                os.environ["FAKE_DELAY"] = "5"
+                j = self.job()
+                thread, result = self.run_in_thread(j)
+                self.assertTrue(wait_for(lambda: self.fakes_alive(), 5))
+                self.settle(j, status, error)
+                settled = time.monotonic()
+                thread.join(8)
+                self.assertFalse(thread.is_alive(), "the runner went on")
+                self.assertLess(time.monotonic() - settled, 3)
+                self.assertEqual(result, [status])
+                job = self.get(j)
+                self.assertEqual((job["status"], job["error"]), (status, error))
+                self.assertEqual(self.fakes_alive(), [])
 
 
 class GuardTests(RunnerTestCase):
@@ -908,12 +1120,7 @@ class GrandchildTests(RunnerTestCase):
     def setUp(self):
         super().setUp()
         os.environ["FAKE_GRANDCHILD"] = "30"
-        self.addCleanup(self.kill_grandchildren)
-
-    def kill_grandchildren(self):
-        for pid in self.fakes_alive(b"fake-grandchild"):
-            kill_quietly(pid)
-        self.assertTrue(wait_for(lambda: not self.fakes_alive(b"fake-grandchild"), 3))
+        self.collect_fake_children()
 
     def run_bounded(self, job_id, seconds):
         result = []
@@ -929,7 +1136,14 @@ class GrandchildTests(RunnerTestCase):
         self.assertEqual(self.run_bounded(j, 4), "done")
         job = self.get(j)
         self.assertEqual((job["result"], job["usage"]), ("ok", Usage(100, 0, 10)))
-        self.assertTrue(self.fakes_alive(b"fake-grandchild"))
+        [child] = self.child_pids()
+        self.assertFalse(pid_alive(child))
+
+    def test_clean_environment_survives(self):
+        os.environ["FAKE_CLEAN_ENV"] = "1"
+        self.assertEqual(self.run_bounded(self.job(), 4), "done")
+        [child] = self.child_pids()
+        self.assertTrue(pid_alive(child))
 
     def test_stopped_over_cap(self):
         os.environ["FAKE_FIXTURE"] = str(FIXTURES / "claude-write.jsonl")
@@ -944,12 +1158,13 @@ class ProcessTests(RunnerTestCase):
         self.assertTrue(pid_alive(os.getpid()))
         self.assertFalse(pid_alive(999999999))
         zombie = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(zombie.wait, timeout=5)
+        self.addCleanup(zombie.kill)
         self.assertTrue(wait_for(lambda: not pid_alive(zombie.pid), 5))
-        zombie.wait()
 
     def test_spawn_runner(self):
         j = self.job()
-        pid = spawn_runner(j)
+        pid = self.start_runner(j)
         self.assertIsInstance(pid, int)
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
         self.assertEqual(self.get(j)["pid"], pid)
@@ -968,7 +1183,7 @@ class ProcessTests(RunnerTestCase):
         old = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, old)
-        spawn_runner(j)
+        self.start_runner(j)
         self.assertTrue(wait_for(lambda: self.get(j)["status"] in ("done", "failed"), 5))
         self.assertEqual((self.get(j)["status"], self.get(j)["error"]), ("done", ""))
         [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
@@ -1006,7 +1221,7 @@ class ProcessTests(RunnerTestCase):
         self.addCleanup(restore_env, "PYTHONPATH", None)
         j = self.job()
         with mock.patch.object(runner.subprocess, "Popen", side_effect=popen):
-            spawn_runner(j)
+            self.start_runner(j)
         self.assertEqual(seen[0]["PYTHONPATH"], str(REPO))
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
 
@@ -1019,13 +1234,13 @@ class ProcessTests(RunnerTestCase):
             return real(cmd, *args, **kw)
         j = self.job()
         with mock.patch.object(runner.subprocess, "Popen", side_effect=popen):
-            spawn_runner(j)
+            self.start_runner(j)
         self.assertEqual(started[0], [sys.executable, "-P", "-m", "triolib.runner", j])
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
 
     def test_spawn_runner_for_a_job_that_does_not_exist(self):
         start = time.monotonic()
-        pid = spawn_runner("j-no-such-job")   # the runner exits on its own at once
+        pid = self.start_runner("j-no-such-job")   # the runner exits on its own at once
         self.assertIsInstance(pid, int)
         self.assertLess(time.monotonic() - start, 10)
         self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
@@ -1035,7 +1250,7 @@ class ProcessTests(RunnerTestCase):
         calls = []
         with mock.patch("triolib.context.wait_for_cmdline",
                         side_effect=lambda pid, tail, **kw: calls.append((pid, tail)) or True):
-            pid = spawn_runner(j)
+            pid = self.start_runner(j)
         self.assertEqual(calls, [(pid, ["triolib.runner", j])])
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
         self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
@@ -1043,8 +1258,7 @@ class ProcessTests(RunnerTestCase):
     def test_cancel(self):
         os.environ["FAKE_DELAY"] = "5"
         j = self.job()
-        pid = spawn_runner(j)
-        self.addCleanup(kill_quietly, pid)
+        pid = self.start_runner(j)
         self.assertTrue(wait_for(lambda: self.fakes_alive(), 5))
         self.assertEqual(self.get(j)["status"], "running")
         os.kill(pid, signal.SIGTERM)
@@ -1059,3 +1273,283 @@ class ProcessTests(RunnerTestCase):
         self.assertNotEqual(out.returncode, 0)
         self.assertEqual(len(out.stderr.strip().splitlines()), 1)
         self.assertIn("j99", out.stderr)
+
+
+class RunnerSignalTests(RunnerTestCase):
+    """The runner process is signalled or killed while its tool runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.kill_fakes)   # runs before assert_no_fakes_left
+
+    def kill_fakes(self):
+        for pid in self.fakes_alive(b"fake"):
+            kill_quietly(pid)
+
+    def started(self, **env):
+        os.environ.update(env)
+        j = self.job()
+        pid = self.start_runner(j)
+        self.assertTrue(wait_for(lambda: self.fakes_alive(), 5))
+        self.assertEqual(self.get(j)["status"], "running")
+        return j, pid
+
+    def test_hup_int_and_quit_cancel_the_job_as_term_does(self):
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+            with self.subTest(signal=sig.name):
+                j, pid = self.started(FAKE_DELAY="5")
+                os.kill(pid, sig)
+                self.assertTrue(wait_for(lambda: self.get(j)["status"] != "running", 8))
+                self.assertEqual((self.get(j)["status"], self.get(j)["error"]),
+                                 ("cancelled", "cancelled"))
+                self.assertTrue(wait_for(lambda: not self.fakes_alive(), 3))
+                self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+
+    def test_a_killed_runner_takes_its_tool_with_it(self):
+        # The test process adopts the orphaned tool, so it sees it end, by SIGTERM, and reaps
+        # it rather than leave it to init.
+        if not self.adopt_orphans():
+            self.skipTest("no prctl")
+        j, pid = self.started(FAKE_DELAY="30")   # without help it would live 30 s
+        [tool] = self.fakes_alive()
+        ended = {}
+        # Bounded cleanup if the test fails: kill and reap it (before adoption is undone).
+        self.addCleanup(lambda: "status" in ended or self.kill_and_reap([tool]))
+
+        def reaped():
+            try:
+                got, status = os.waitpid(tool, os.WNOHANG)
+            except ChildProcessError:   # not (yet) ours: the runner has not been reaped yet
+                return False
+            if got:
+                ended["status"] = status
+            return bool(got)
+        os.kill(pid, signal.SIGKILL)
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+        self.assertTrue(wait_for(reaped, 5), self.fakes_alive())
+        self.assertTrue(os.WIFSIGNALED(ended["status"]))
+        self.assertEqual(os.WTERMSIG(ended["status"]), signal.SIGTERM)   # the death signal
+
+    def preexec_in_child(self, parent, then=""):
+        """Run the tool's preexec in a child that, like the runner, catches SIGTERM."""
+        script = ("import os, signal, sys, time\n"
+                  "from triolib import runner\n"
+                  "signal.signal(signal.SIGTERM, lambda *a: None)   # the runner's handler\n"
+                  "runner._die_with(int(sys.argv[1]), runner._load_prctl())()\n"
+                  + then +
+                  "print('went on', flush=True)\n")
+        return subprocess.run([sys.executable, "-c", script, str(parent)], cwd=REPO,
+                              capture_output=True, text=True, timeout=10)
+
+    def test_a_tool_whose_runner_died_before_prctl_does_not_go_on(self):
+        out = self.preexec_in_child(1)   # its parent is not 1: the runner is gone
+        self.assertNotIn("went on", out.stdout)
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_a_tool_whose_runner_is_alive_goes_on(self):
+        out = self.preexec_in_child(os.getpid())
+        self.assertEqual((out.stdout, out.returncode), ("went on\n", 0), out.stderr)
+
+    def test_the_death_signal_before_exec_is_not_caught(self):
+        # The runner dies after prctl, before the tool's exec: SIGTERM must still end it.
+        out = self.preexec_in_child(os.getpid(), "os.kill(os.getpid(), signal.SIGTERM)\n"
+                                                 "time.sleep(2)\n")
+        self.assertEqual((out.stdout, out.returncode), ("", -signal.SIGTERM), out.stderr)
+
+    def in_process_main(self, j):
+        handlers = {s: signal.getsignal(s) for s in
+                    (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)}
+        try:
+            return runner.main([j])
+        finally:
+            for s, h in handlers.items():
+                signal.signal(s, h)
+
+    def test_the_job_runs_without_ctypes(self):
+        j = self.job()
+        with mock.patch.object(runner, "ctypes", None):
+            self.assertEqual(self.in_process_main(j), 0)
+        self.assertEqual(self.get(j)["status"], "done")
+
+    def test_the_job_runs_without_prctl(self):
+        j = self.job()
+        with mock.patch.object(runner, "_load_prctl", return_value=None):
+            self.assertEqual(self.in_process_main(j), 0)
+        self.assertEqual(self.get(j)["status"], "done")
+
+
+class MarkedProcessTests(RunnerTestCase):
+    """Check both the tool's own group and a separate session."""
+
+    def setUp(self):
+        super().setUp()
+        self.collect_fake_children()
+        os.environ.update(FAKE_GRANDCHILD="30", FAKE_STUBBORN_CHILD="30")
+
+    def assert_children_gone(self):
+        children = self.child_pids()
+        self.assertEqual(len(children), 2)
+        self.assertFalse(any(pid_alive(pid) for pid in children))
+
+    def ended(self, j, want, act=None, settled=False):
+        pid = self.start_runner(j)
+        if act:
+            self.assertTrue(wait_for(lambda: self.fakes_alive(b"fake-grandchild"), 5))
+            act(pid)
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] not in ("queued", "running"), 15))
+        self.assertEqual(self.get(j)["status"], want, self.get(j)["error"])
+        if not settled:
+            self.assert_children_gone()   # already gone when the runner writes the end state
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+        self.assert_children_gone()
+
+    def killed_runner(self):
+        os.environ["FAKE_DELAY"] = "30"
+        j = self.job()
+        pid = self.start_runner(j)
+        self.assertTrue(wait_for(lambda: len(self.child_pids()) == 2, 5))
+        [tool] = self.fakes_alive()
+        self.addCleanup(lambda: self.assertEqual(self.kill_and_reap([tool]), []))
+        os.kill(pid, signal.SIGKILL)
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+        return j
+
+    def test_cancel_after_runner_killed(self):
+        j = self.killed_runner()
+        self.assertEqual(Jobs(self.store).cancel(j)["status"], "cancelled")
+        self.assert_children_gone()
+
+    def test_sweep_after_runner_killed(self):
+        j = self.killed_runner()
+        self.assertEqual(Jobs(self.store).wait([j], timeout=0)[0]["status"], "failed")
+        self.assert_children_gone()
+
+    def test_done(self):
+        self.ended(self.job(), "done")
+
+    def test_failed(self):
+        os.environ["FAKE_EXIT"] = "3"
+        self.ended(self.job(), "failed")
+
+    def test_cancelled(self):
+        os.environ["FAKE_DELAY"] = "5"
+        self.ended(self.job(), "cancelled", lambda pid: os.kill(pid, signal.SIGTERM))
+
+    def test_settled_elsewhere(self):
+        os.environ["FAKE_DELAY"] = "5"
+        j = self.job()
+        self.ended(j, "failed", lambda pid: self.settle(j), settled=True)
+
+    def test_stopped_over_cap(self):
+        os.environ.update(FAKE_FIXTURE=str(FIXTURES / "claude-write.jsonl"), FAKE_DELAY="0.2")
+        self.ended(self.job(cap=100), "stopped_over_cap")
+
+    def test_timed_out(self):
+        self.config(top="job_timeout_minutes = 0.02\n")   # 1.2 s
+        os.environ["FAKE_DELAY"] = "5"
+        self.ended(self.job(), "timed_out")
+
+
+class StoppedBeforeUsageTests(RunnerTestCase):
+    """Codex reports usage only in its last event: a job stopped before it is booked at its cap."""
+
+    PROMPT = "p" * 4000   # a prompt estimate of 1000
+
+    def setUp(self):
+        super().setUp()
+        os.environ["FAKE_DELAY"] = "5"   # nothing for 5 s, then the events
+
+    def cancelled(self, j, after=0.5):
+        cancel = threading.Event()
+        timer = threading.Timer(after, cancel.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        return run_job(j, cancel)
+
+    def test_adapters_that_report_only_at_the_end(self):
+        from triolib.adapters import get_adapter
+        self.assertEqual([get_adapter(t).reports_at_end for t in ("claude", "codex", "antigravity")],
+                         [False, True, False])
+
+    def test_cancelled_codex_job_is_booked_at_its_cap(self):
+        self.config(extra="[weights]\ncodex = 1.5\n")
+        j = self.job(tool="codex", cap=30001, prompt=self.PROMPT)
+        self.assertEqual(self.cancelled(j), "cancelled")
+        self.assertEqual(self.get(j)["usage"], Usage(20001, 0, 0, True))   # ceil(30001 / 1.5)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        self.assertGreaterEqual(jobs.counted(self.get(j)), 30001)
+        self.assertTrue(jobs.status("r1")["runs"][0]["by_tool"]["codex"]["estimated"])
+
+    def test_the_prompt_estimate_when_it_is_larger(self):
+        for cap in (0, 400):   # no ceiling: cap 0
+            j = self.job(tool="codex", cap=cap, prompt=self.PROMPT)
+            self.assertEqual(self.cancelled(j), "cancelled")
+            self.assertEqual(self.get(j)["usage"], Usage(1000, 0, 0, True), cap)
+
+    def test_timed_out_codex_job_is_booked_at_its_cap(self):
+        self.config(top="job_timeout_minutes = 0.01\n")
+        j = self.job(tool="codex", cap=50000, prompt=self.PROMPT)
+        self.assertEqual(run_job(j), "timed_out")
+        self.assertEqual(self.get(j)["usage"], Usage(50000, 0, 0, True))
+
+    def test_codex_job_settled_elsewhere_is_booked_at_its_cap(self):
+        j = self.job(tool="codex", cap=50000, prompt=self.PROMPT)
+        timer = threading.Timer(0.5, lambda: self.settle(j))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.assertEqual(run_job(j), "failed")
+        job = self.get(j)
+        self.assertEqual((job["error"], job["usage"]),
+                         ("runner exited unexpectedly", Usage(50000, 0, 0, True)))
+
+    def codex_events(self, *events):
+        fixture = self.tmp / "fixture.jsonl"
+        fixture.write_text("".join(json.dumps(e) + "\n" for e in (
+            {"type": "thread.started", "thread_id": "t1"}, *events)))
+        os.environ.update(FAKE_FIXTURE=str(fixture), FAKE_DELAY="0", FAKE_LINGER="5")
+
+    def test_a_partial_answer_is_not_booked_on_top_of_the_cap(self):
+        self.codex_events({"type": "item.completed",
+                           "item": {"type": "agent_message", "text": "a" * 2000}})
+        # max(ceil(cap / weight), len(prompt) // 4) fresh tokens, nothing for the partial answer
+        for cap, fresh in ((10000, 10000), (1200, 1200), (0, 1000)):
+            j = self.job(tool="codex", cap=cap, prompt=self.PROMPT)
+            self.assertEqual(self.cancelled(j, 1), "cancelled")
+            job = self.get(j)
+            self.assertEqual((job["result"], job["usage"]),
+                             ("a" * 2000, Usage(fresh, 0, 0, True)), cap)
+
+    def test_the_estimate_is_kept_when_the_notes_cannot_be_posted(self):
+        self.codex_events({"type": "item.completed", "item": {
+            "type": "agent_message", "text": "partial\nNOTES FOR TEAMMATES:\nhalf done"}})
+        j = self.job(tool="codex", cap=10000)
+        with mock.patch.object(Store, "post", side_effect=sqlite3.OperationalError("full")):
+            self.assertEqual(self.cancelled(j, 1), "failed")   # its end is never written
+        self.assertEqual(self.get(j)["usage"], Usage(10000, 0, 0, True))
+
+    def test_a_reported_zero_is_not_taken_for_no_report(self):
+        self.codex_events({"type": "item.completed",
+                           "item": {"type": "agent_message", "text": "b" * 400}},
+                          {"type": "turn.completed", "usage": {
+                              "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}})
+        j = self.job(tool="codex", cap=10000, prompt=self.PROMPT)
+        self.assertEqual(self.cancelled(j, 1), "cancelled")   # while it lingers after the end
+        # The ordinary estimate for a tool that reports nothing, not the cap.
+        self.assertEqual(self.get(j)["usage"], Usage(1000, 0, 100, True))
+
+    def test_a_codex_job_whose_tool_never_started_costs_nothing(self):
+        self.set_bin("codex", "/nonexistent/codex")
+        j = self.job(tool="codex", cap=50000, prompt=self.PROMPT)
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["usage"], Usage())
+
+    def test_a_codex_job_that_reported_keeps_its_figures(self):
+        os.environ["FAKE_DELAY"] = "0"
+        j = self.job(tool="codex", cap=50000, prompt=self.PROMPT)
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(self.get(j)["usage"], Usage(100, 0, 10))
+
+    def test_other_tools_keep_the_prompt_estimate(self):
+        j = self.job(tool="claude", cap=50000, prompt=self.PROMPT)
+        self.assertEqual(self.cancelled(j, 0.3), "cancelled")
+        self.assertEqual(self.get(j)["usage"], Usage(1000, 0, 0, True))

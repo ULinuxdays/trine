@@ -8,6 +8,7 @@ from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_sess
 class CodexAdapter(Adapter):
     name = "codex"
     cumulative = True
+    reports_at_end = True
     read_only_commands = True
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":
@@ -46,6 +47,7 @@ class CodexAdapter(Adapter):
                 state.error = None
             u = event.get("usage")
             if isinstance(u, dict):
+                state.usage_reported = True
                 cached = as_int(u.get("cached_input_tokens"))
                 state.usage = Usage(max(0, as_int(u.get("input_tokens")) - cached),
                                     cached, as_int(u.get("output_tokens")))

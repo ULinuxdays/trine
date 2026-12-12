@@ -25,6 +25,7 @@ class ParseState:
     text: str = ""
     structured: "dict | None" = None
     usage: Usage = Usage()
+    usage_reported: bool = False   # a usage event arrived, even one of all zeros
     finished: bool = False
     error: "str | None" = None
     denied: list = field(default_factory=list)   # refused actions, when they cost the answer
@@ -34,6 +35,7 @@ class ParseState:
 class Adapter:
     name: str
     cumulative: bool = False
+    reports_at_end: bool = False   # usage only in the last event: none while it works
     read_only_commands: bool = False   # read-only mode can still run shell commands
     read_only_note: str = ""   # a rule line for this tool's read-only jobs
 

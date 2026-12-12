@@ -251,6 +251,9 @@ Each level also says whether jobs may use the tool's skills and slash commands
   lets you make one tool's tokens count for more.
 - If a tool reports no usage, `trio` estimates from text length and marks the
   figure "estimated".
+- Codex reports usage only when it ends: a Codex job stopped before then
+  (cancelled, over the time limit, or settled elsewhere while it ran) is booked
+  at its cap, or at the prompt estimate when that is larger, marked "estimated".
 
 ### Modes
 
@@ -304,6 +307,9 @@ restriction on `delegate`.
   ancestors counts as a worker whatever its environment says. At that depth
   the MCP server lists no tools and refuses every call, and the `trio` command
   refuses to start or change runs.
+- **Cleanup:** When a job ends, trio also stops whatever the tool started that
+  still carries the job's `TRIO_JOB` and `TRIO_HOME` environment markers, but
+  it misses processes started with a cleaned environment.
 - **Waiting:** `delegate` returns at once with a job id and `wait` blocks for a
   bounded time, so no tool's MCP timeout is hit.
 - **Module path:** trio's command and MCP server run in Python's isolated mode
