@@ -255,6 +255,23 @@ class LeadTests(unittest.TestCase):
         fake, _, _ = go("lead", script)
         self.assertEqual([c["tool"] for c in fake.calls[1:3]], ["codex", "antigravity"])
 
+    def test_planned_tasks_for_tools_off_the_team_go_to_the_workers(self):
+        script = [plan(("antigravity", "a"), ("claude", "b")), job("x"), job("y"), review()]
+        fake, r, _ = go("lead", script, workers=("codex",))
+        self.assertEqual([(c["method"], c["tool"], c["text"]) for c in fake.calls[1:3]],
+                         [("start", "codex", "a"), ("start", "codex", "b")])
+        self.assertEqual(r["status"], "done")
+
+    def test_new_tasks_for_tools_off_the_team_go_to_the_workers_in_turn(self):
+        script = [plan(("codex", "a")), job("ra"),
+                  review(False, "more", new_tasks=[("claude", "c"), ("agy", "d"),
+                                                   ("claude", "e")]),
+                  job("rc"), job("rd"), job("re"), review()]
+        fake, r, _ = go("lead", script, workers=("codex", "antigravity"))
+        starts = [(c["tool"], c["text"]) for c in fake.calls if c["method"] == "start"]
+        self.assertEqual(starts[2:], [("codex", "c"), ("antigravity", "d"), ("antigravity", "e")])
+        self.assertEqual(r["status"], "done")
+
     def test_too_many_tasks_dropped(self):
         script = [plan(*[("codex", str(i)) for i in range(5)])] + [job("x")] * 4 + [review()]
         fake, _, lines = go("lead", script)

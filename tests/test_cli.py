@@ -346,6 +346,19 @@ class FlowTests(CliTestCase):
         self.assert_done(out, "all built")
         self.assertIn("j4 review: 1 follow-ups, 0 new tasks", out.stdout.splitlines())
 
+    def test_lead_keeps_tasks_on_the_team(self):
+        plan = {"tasks": [{"tool": "antigravity", "task": "part A"},
+                          {"tool": "claude", "task": "part B"}], "notes": ""}
+        os.environ["FAKE_REPLIES"] = json.dumps([
+            answer("Your workers have finished", structured={
+                "done": True, "summary": "all built", "followups": [], "new_tasks": []}),
+            answer("Plan this task", structured=plan)])
+        out = self.trio("run", "--mode", "lead", "--workers", "codex", "build the thing")
+        jobs = [(j["id"], j["tool"], j["role"]) for j in self.store().list_jobs("r1")]
+        self.assertEqual(jobs, [("j1", "claude", "manager"), ("j2", "codex", "worker"),
+                                ("j3", "codex", "worker"), ("j4", "claude", "manager")])
+        self.assert_done(out, "all built")
+
     def test_council(self):
         out, jobs = self.run_flow("council", [
             answer("Three agents answered", text="the merged answer"),

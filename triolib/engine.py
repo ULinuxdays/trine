@@ -1,5 +1,5 @@
 """Step engine for `trio run`: steps through a flow when no agent is in charge."""
-from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens
+from .config import ConfigError, canonical_tool, fmt_tokens
 from .jobs import BudgetReserved, OverBudget, TrioError
 from .runner import answer_without_notes, notes_from
 
@@ -233,7 +233,7 @@ class _Engine:
     # -- lead
 
     def clean_tasks(self, tasks) -> list:
-        """Fix tool names and enforce the per-round limit; returns [(tool, text)]."""
+        """Keep tasks on the run's workers and enforce the per-round limit; returns [(tool, text)]."""
         workers = self.run["workers"]
         limit = 2 * len(workers)
         good, turn = [], 0
@@ -245,7 +245,7 @@ class _Engine:
                 tool = canonical_tool(t.get("tool"))
             except (ConfigError, TypeError, AttributeError):
                 tool = None
-            if tool not in TOOLS:
+            if tool not in workers:   # unknown, left off the team, or the manager itself
                 tool = workers[turn % len(workers)]
                 turn += 1
             good.append((tool, t["task"]))
