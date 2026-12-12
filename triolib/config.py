@@ -15,6 +15,8 @@ job_timeout_minutes = 30
 wait_seconds = 45
 poll_seconds = 0.5
 max_depth = 1
+# most tokens all runs together may use per day; 0 = no limit
+day_ceiling = 0
 
 [tools.claude]
 bin = "claude"
@@ -167,6 +169,8 @@ def _validate(cfg: dict, fail) -> None:
         positive(key, cfg[key])
     if not _is_int(cfg["max_depth"]) or cfg["max_depth"] < 0:
         fail("max_depth", "must be a whole number, 0 or more")
+    if not _is_int(cfg["day_ceiling"]) or cfg["day_ceiling"] < 0:
+        fail("day_ceiling", "must be a whole number, 0 or more")
 
     for name, t in table("tools", cfg["tools"]).items():
         if name not in TOOLS:

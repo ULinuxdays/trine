@@ -1,12 +1,15 @@
+import datetime
 import json
 import os
 import time
+from unittest import mock
 
 from helpers import FAKES, TrioTestCase
 from lookalike import LookAlikes
 from triolib.adapters import get_adapter
 from triolib.config import load_config
-from triolib.jobs import MAX_PROMPT_BYTES, BudgetReserved, Jobs, TrioError, usage_line
+from triolib.jobs import (MAX_PROMPT_BYTES, BudgetReserved, Jobs, OverBudget, TrioError,
+                          usage_line)
 from triolib.store import Store
 from triolib.usage import Usage
 
@@ -359,6 +362,109 @@ class ReplyTests(JobsTestCase):
         self.jobs.set_cap("r1", 0)
         with self.assertRaisesRegex(TrioError, "limit 100000"):
             self.jobs.reply("j1", "x" * 100001)
+
+
+def day_refusal(used, ceiling):
+    return (f"today's ceiling is reached ({used} of {ceiling} tokens used today); it resets at "
+            "midnight, or raise day_ceiling in the config")
+
+
+class DayCeilingTests(JobsTestCase):
+    top_toml = "day_ceiling = 1000"
+    extra_toml = "[weights]\nclaude = 2.0\n"
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()   # the one clock both the test and the check use
+        self.today = datetime.date.fromtimestamp(self.now)
+        by_day = Jobs.usage_by_day
+        patcher = mock.patch.object(Jobs, "usage_by_day",
+                                    lambda jobs, days: by_day(jobs, days, now=self.now))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.earlier = self.store.create_run(cwd=str(self.tmp), task="t")["id"]   # r1
+
+    def spend(self, tokens, tool="codex", days_ago=0, run_id=None):
+        """A finished job of `tokens` fresh input, created at noon `days_ago` days ago."""
+        job = self.store.create_job(run_id=run_id or self.earlier, tool=tool, role="worker",
+                                    tier="low", status="done", usage=Usage(tokens, 7, 0))
+        noon = datetime.datetime.combine(self.today - datetime.timedelta(days=days_ago),
+                                         datetime.time(12)).timestamp()
+        self.store.conn.execute("UPDATE jobs SET created = ? WHERE n = ?",
+                                (noon, int(job["id"][1:])))
+        return job["id"]
+
+    def refused(self, call, used=1000):
+        with self.assertRaises(TrioError) as cm:
+            call()
+        self.assertNotIsInstance(cm.exception, OverBudget)
+        self.assertEqual(str(cm.exception), day_refusal(used, 1000))
+
+    def test_today_counts_every_run_with_weights_and_not_yesterday(self):
+        self.spend(100, "claude")                 # counts 200
+        self.spend(50)
+        self.spend(99999, days_ago=1)
+        self.jobs.start_run("pair")
+        self.spend(30, run_id="r2")
+        self.assertEqual(self.jobs.used_today(), 280)
+
+    def test_start_run_refuses_at_the_ceiling(self):
+        self.spend(400, "claude")
+        self.spend(200)
+        self.refused(lambda: self.jobs.start_run("pair"))
+        self.assertEqual([r["id"] for r in self.store.list_runs()], ["r1"])
+
+    def test_start_refuses_at_the_ceiling(self):
+        self.jobs.start_run("pair")
+        self.spend(1500)
+        self.refused(lambda: self.jobs.start("r2", "claude", "x"), used=1500)
+        self.assertEqual(self.store.list_jobs("r2"), [])
+
+    def test_reply_refuses_at_the_ceiling(self):
+        self.jobs.start_run("pair")
+        first = self.jobs.start("r2", "codex", "x")["id"]
+        self.finish(first, session_id="s1")
+        self.spend(1000)
+        self.refused(lambda: self.jobs.reply(first, "more"))
+        self.assertEqual([j["id"] for j in self.store.list_jobs("r2")], [first])
+
+    def test_one_token_under_is_not_refused(self):
+        self.spend(999)
+        self.jobs.start_run("pair")
+        first = self.jobs.start("r2", "codex", "x")
+        self.assertEqual(first["cap"], 102000)   # the job's cap is the run's, as before
+        self.finish(first["id"], session_id="s1")
+        self.jobs.reply(first["id"], "more")
+
+    def test_checked_after_status_and_size_before_the_run_ceiling(self):
+        self.jobs.start_run("pair", cap=10)
+        self.spend(10, run_id="r2")              # the run is at its own ceiling too
+        self.spend(990)
+        self.refused(lambda: self.jobs.start("r2", "codex", "x"))
+        with self.assertRaisesRegex(TrioError, "^task text is 100001 bytes"):
+            self.jobs.start("r2", "codex", "x" * 100001)
+        self.jobs.stop_run("r2")
+        with self.assertRaisesRegex(TrioError, "^run r2 is stopped$"):
+            self.jobs.start("r2", "codex", "x")
+
+    def test_jobs_already_running_are_not_stopped(self):
+        self.jobs.start_run("pair")
+        running = self.jobs.start("r2", "codex", "x")["id"]
+        self.store.update_job(running, status="running")
+        self.spend(1000)
+        self.refused(lambda: self.jobs.start("r2", "claude", "y"))
+        self.assertEqual(self.store.get_job(running)["status"], "running")
+
+
+class NoDayCeilingTests(JobsTestCase):
+    def test_no_usage_query_at_admission(self):
+        self.assertEqual(self.jobs.config["day_ceiling"], 0)
+        with mock.patch.object(Store, "jobs_created_since",
+                               side_effect=AssertionError("queried the day's usage")):
+            self.jobs.start_run("pair")
+            first = self.jobs.start("r1", "codex", "x")["id"]
+            self.finish(first, session_id="s1")
+            self.jobs.reply(first, "more")
 
 
 class WaitTests(JobsTestCase):

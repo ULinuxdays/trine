@@ -27,6 +27,21 @@ class ConfigTests(TrioTestCase):
             "manager": "medium", "worker": "low", "subagents": 0, "skills": False,
             "review_rounds": 1, "parallel": 2, "ceiling": 300000})
 
+    def test_day_ceiling_defaults_to_none(self):
+        self.assertEqual(load_config()["day_ceiling"], 0)
+        self.assertEqual(self.cfg('default_manager = "codex"\n')["day_ceiling"], 0)
+        self.assertEqual(self.cfg("day_ceiling = 2000000\n")["day_ceiling"], 2000000)
+        self.assertIn("\n# most tokens all runs together may use per day; 0 = no limit\n"
+                      "day_ceiling = 0\n", DEFAULT_CONFIG_TOML)
+
+    def test_day_ceiling_must_be_a_whole_number(self):
+        for bad in ("-1", "1.5", '"2M"', "true", "[1]"):
+            self.config_file.write_text(f"day_ceiling = {bad}\n")
+            with self.assertRaises(ConfigError, msg=bad) as cm:
+                load_config()
+            self.assertEqual(str(cm.exception),
+                             f"{self.config_file}: day_ceiling: must be a whole number, 0 or more")
+
     def test_skills_defaults(self):
         got = {k: v["skills"] for k, v in load_config()["spend"].items()}
         self.assertEqual(got, {"low": False, "medium": False, "high": True, "max": True})

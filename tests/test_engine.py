@@ -21,7 +21,8 @@ def job(text="", status="done", structured=None, error=None, tokens=0):
 class FakeJobs:
     """Records every call; hands out scripted jobs in order."""
 
-    def __init__(self, scripted, raises_at=None, reserved_at=()):
+    def __init__(self, scripted, raises_at=None, reserved_at=(),
+                 refusal="run r1 is at its ceiling (10 of 10 tokens used)"):
         self.script = list(scripted)
         self.attempts = 0
         self.reserved_at = set(reserved_at)   # attempts refused because the budget is reserved
@@ -32,6 +33,7 @@ class FakeJobs:
         self.pending = set()  # started, not yet waited for
         self.n = 0
         self.raises_at = raises_at
+        self.refusal = refusal
 
     def _next(self, tool, role, session=None):
         self.attempts += 1
@@ -39,7 +41,7 @@ class FakeJobs:
             raise BudgetReserved(RESERVED)
         self.n += 1
         if self.raises_at == self.n:
-            raise TrioError("run r1 is at its ceiling (10 of 10 tokens used)")
+            raise TrioError(self.refusal)
         j = dict(self.script.pop(0), id=f"j{self.n}", tool=tool, role=role, tier="low")
         self.by_id[j["id"]] = j
         self.session[j["id"]] = session or j["id"]
@@ -76,7 +78,8 @@ def make_run(flow, parallel=3, rounds=1, workers=("codex", "antigravity")):
 
 
 def go(flow, script, **kw):
-    fake = FakeJobs(script, kw.pop("raises_at", None), kw.pop("reserved_at", ()))
+    fake = FakeJobs(script, kw.pop("raises_at", None), kw.pop("reserved_at", ()),
+                    **({"refusal": kw.pop("refusal")} if "refusal" in kw else {}))
     lines = []
     result = run_mode(fake, make_run(flow, **kw), "the task", out=lines.append)
     return fake, result, lines
@@ -543,6 +546,16 @@ class PartialGroupTests(unittest.TestCase):
         self.assertIn("j1 done · 5", lines)
         self.assertEqual((r["status"], r["reason"]),
                          ("stopped", "run r1 is at its ceiling (10 of 10 tokens used)"))
+
+
+    def test_a_day_ceiling_refusal_waits_for_the_group_and_is_no_budget_stop(self):
+        day = ("today's ceiling is reached (2000 of 2000 tokens used today); it resets at "
+               "midnight, or raise day_ceiling in the config")
+        fake, r, lines = go("lead", [plan(("codex", "a"), ("antigravity", "b")),
+                                     job("ra", tokens=7)], raises_at=3, refusal=day)
+        self.assertEqual(fake.waits, [["j1"], ["j2"]])
+        self.assertIn("j2 done · 7", lines)
+        self.assertEqual(r, {"status": "stopped", "summary": "", "reason": day})
 
 
 class ReservedBudgetTests(unittest.TestCase):

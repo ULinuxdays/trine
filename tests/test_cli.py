@@ -890,6 +890,48 @@ class InProcessTests(CliTestCase):
         self.assertEqual(err_raw.getvalue(), b"trio: no such job j?\n")
 
 
+class DayCeilingRunTests(CliTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_config(top_toml="day_ceiling = 100")
+        # Every job counts as today's, whatever the wall clock does meanwhile.
+        patcher = mock.patch("triolib.jobs.usage_period", return_value=(datetime.date.max, 0.0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def refusal(used):
+        return (f"today's ceiling is reached ({used} of 100 tokens used today); it resets at "
+                "midnight, or raise day_ceiling in the config")
+
+    def run_here(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["run", "--mode", "pair", "write hello"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_used_up_day_refuses_the_run(self):
+        store = self.store()
+        earlier = store.create_run(cwd=str(self.work), task="t", status="done")["id"]
+        store.create_job(run_id=earlier, tool="codex", role="worker", tier="low",
+                         status="done", usage=Usage(100, 0, 0))
+        code, out, err = self.run_here()
+        self.assertEqual((code, out, err), (2, "", f"trio: {self.refusal(100)}\n"))
+        self.assertEqual([r["id"] for r in store.list_runs()], [earlier])
+        self.assertEqual(self.calls(), [])
+
+    def test_a_run_that_uses_up_the_day_stops(self):
+        code, out, err = self.run_here()   # the doer counts 110: the checker is refused
+        lines = out.splitlines()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertTrue(lines[-1].startswith(f"stopped: {self.refusal(110)} · used 110 of 300k"),
+                        lines[-1])
+        self.assertNotIn("cannot be continued", out)
+        self.assertEqual([(j["tool"], j["status"]) for j in self.store().list_jobs("r1")],
+                         [("claude", "done")])
+        self.assertEqual(self.store().get_run("r1")["status"], "stopped")
+
+
 class UsageCommandTests(CliTestCase):
     ZONE = "XXX-5"   # POSIX for UTC+5: local days differ from UTC days for part of every day
 
@@ -984,6 +1026,28 @@ class UsageCommandTests(CliTestCase):
         self.assertEqual(self.usage(), "no jobs in the last 7 days\n")
         self.assertEqual(self.usage("--days", "1"), "no jobs in the last 1 day\n")
         self.assertEqual(self.usage("--days", "2"), "no jobs in the last 2 days\n")
+
+    def test_the_day_ceiling_line_follows_the_total(self):
+        self.write_config(top_toml="day_ceiling = 2500000")
+        self.job(0, "claude", 800000, 74000)
+        self.job(1, "codex", 5000)
+        self.assertEqual(self.usage().splitlines()[-2:], [
+            "total       879k  claude 874k · codex 5k  2 jobs",
+            "day ceiling 2.5M · 874k used today"])
+        self.assertEqual(self.usage("--days", "1").splitlines()[-1],
+                         "day ceiling 2.5M · 874k used today")
+
+    def test_the_day_ceiling_line_follows_no_jobs(self):
+        self.write_config(top_toml="day_ceiling = 500000")
+        self.job(9, "claude", 1000)
+        self.assertEqual(self.usage(), "no jobs in the last 7 days\n"
+                                       "day ceiling 500k · 0 used today\n")
+
+    def test_no_day_ceiling_line_at_zero(self):
+        self.job(0, "claude", 1000)
+        self.assertNotIn("day ceiling", self.usage())
+        self.write_config(top_toml="day_ceiling = 0")
+        self.assertEqual(self.usage().splitlines()[-1], "total       1k  claude 1k  1 job")
 
     def test_bad_days_are_refused_in_one_line(self):
         for bad in ("0", "-3", "1.5", "x", "", "²", "99999999999999999999", "1000000"):

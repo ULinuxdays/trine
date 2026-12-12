@@ -94,6 +94,21 @@ class Jobs:
             entry["estimated"] = entry["estimated"] or job["usage"].estimated
         return [per_day[day] for day in sorted(per_day, reverse=True)]
 
+    def used_today(self) -> int:
+        """What `trio usage` shows for today: every job created since local midnight."""
+        rows = self.usage_by_day(1)
+        return rows[0]["counted"] if rows else 0
+
+    def _check_day(self) -> None:
+        """Refuse once all runs together have used `day_ceiling` today (0: no day ceiling)."""
+        ceiling = self.config["day_ceiling"]
+        if not ceiling:
+            return
+        used = self.used_today()
+        if used >= ceiling:
+            raise TrioError(f"today's ceiling is reached ({used} of {ceiling} tokens used today); "
+                            "it resets at midnight, or raise day_ceiling in the config")
+
     # -- runs
 
     def start_run(self, mode, spend="low", cwd=None, task="", caller=None, manager=None,
@@ -109,6 +124,7 @@ class Jobs:
             if shutil.which(program) is None:
                 raise TrioError(f"{tool} is on this team but its program '{program}' was not "
                                 "found; install it or choose the team with --manager / --workers")
+        self._check_day()
         return self.store.create_run(cwd=cwd, task=task, **fields)
 
     def stop_run(self, run_id) -> dict:
@@ -216,7 +232,8 @@ class Jobs:
         return self.store.get_job(job["id"])
 
     def _admit(self, run_id, text) -> tuple:
-        """Checks 2-5 of the refusal order; returns the run and the new job's cap."""
+        """Checks 2-5 of the refusal order, the day ceiling after the task size; returns the
+        run and the new job's cap."""
         run = self._get_run(run_id)
         if run["status"] != "active":
             raise TrioError(f"run {run_id} is {run['status']}")
@@ -224,6 +241,7 @@ class Jobs:
         if size > MAX_PROMPT_BYTES:
             raise TrioError(f"task text is {size} bytes (limit {MAX_PROMPT_BYTES}); "
                             "put the details in a file and point to it")
+        self._check_day()
         jobs = self.store.list_jobs(run_id)
         used, ceiling = self._used(jobs), run["ceiling"]
         if ceiling and used >= ceiling:

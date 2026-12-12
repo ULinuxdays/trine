@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 from helpers import TrioTestCase, damage_database
 from lookalike import LookAlikes
@@ -14,6 +16,7 @@ from triolib.config import DEFAULTS, load_config
 from triolib.jobs import Jobs
 from triolib.mcp_server import _HANDLERS, PROTOCOLS, RESULT_LIMIT, TOOLS, handle, serve
 from triolib.store import Store
+from triolib.usage import Usage
 
 WORKER_REFUSAL = ("this agent is a trio worker (depth 1); trio's tools are not available to "
                   "workers. Put anything your teammates need under \"NOTES FOR TEAMMATES:\" at "
@@ -474,6 +477,43 @@ class StatusTests(McpTestCase):
                  for r in json.loads(self.ok("status").split("\n")[0])["runs"]}
         self.assertEqual(shown, {"r2": "idle", "r1": "active"})
         self.assertEqual(self.store.get_run("r2")["status"], "active")
+
+
+class DayCeilingTests(McpTestCase):
+    REFUSAL = ("today's ceiling is reached ({} of 500 tokens used today); it resets at "
+               "midnight, or raise day_ceiling in the config")
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(top_toml="wait_seconds = 0.2\nday_ceiling = 500")
+        self.jobs = self.make()
+        # Every job counts as today's, whatever the wall clock does meanwhile.
+        patcher = mock.patch("triolib.jobs.usage_period",
+                             return_value=(datetime.date.max, 0.0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def spend(self, run_id, tokens):
+        self.store.create_job(run_id=run_id, tool="codex", role="worker", tier="low",
+                              status="done", usage=Usage(tokens, 0, 0))
+
+    def test_team_start_is_refused(self):
+        earlier = self.store.create_run(cwd=str(self.tmp), task="t")["id"]
+        self.spend(earlier, 500)
+        self.assertEqual(self.refused("team_start", {"mode": "lead"}), self.REFUSAL.format(500))
+        self.assertEqual([r["id"] for r in self.store.list_runs()], [earlier])
+
+    def test_delegate_and_reply_are_refused(self):
+        job = self.run_and_job()
+        self.store.update_job(job["job"], status="done", session_id="s1",
+                              usage=Usage(499, 0, 0))
+        self.ok("delegate", {"run": "r1", "tool": "codex", "task": "one under"})
+        self.store.update_job("j2", status="done", session_id="s2", usage=Usage(1, 0, 0))
+        self.assertEqual(self.refused("delegate", {"run": "r1", "tool": "codex", "task": "y"}),
+                         self.REFUSAL.format(500))
+        self.assertEqual(self.refused("reply", {"job": "j1", "message": "more"}),
+                         self.REFUSAL.format(500))
+        self.assertEqual(len(self.store.list_jobs("r1")), 2)
 
 
 class FailureTests(McpTestCase):

@@ -247,6 +247,7 @@ def cmd_usage(jobs: Jobs, args) -> int:
     rows = jobs.usage_by_day(days)
     if not rows:
         print(f"no jobs in the last {days} day" + ("" if days == 1 else "s"))
+        _day_ceiling_line(jobs)
         return EXIT_DONE
     for row in rows:
         print(_usage_line(str(row["day"]), row))
@@ -258,7 +259,14 @@ def cmd_usage(jobs: Jobs, args) -> int:
              "counted": sum(r["counted"] for r in rows),
              "estimated": any(r["estimated"] for r in rows)}
     print(_usage_line("total".ljust(10), total))
+    _day_ceiling_line(jobs)
     return EXIT_DONE
+
+
+def _day_ceiling_line(jobs: Jobs) -> None:
+    ceiling = jobs.config["day_ceiling"]
+    if ceiling:
+        print(f"day ceiling {fmt_tokens(ceiling)} · {fmt_tokens(jobs.used_today())} used today")
 
 
 # -- commands that need no store
