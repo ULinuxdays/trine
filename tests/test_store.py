@@ -52,11 +52,23 @@ class StoreTests(TrioTestCase):
             self.assertIsNone(self.store.get_run(bad), bad)
         self.assertIsNone(self.store.get_job("j²"))
 
+    def test_only_the_canonical_spelling_is_an_id(self):
+        self.run1()
+        self.store.create_job(run_id="r1", tool="codex")
+        for padded in ("01", "001", "0" * 17 + "1", "00"):
+            self.assertEqual(_number("r", "r" + padded), -1, padded)
+            self.assertIsNone(self.store.get_run("r" + padded), padded)
+            self.assertIsNone(self.store.get_job("j" + padded), padded)
+            self.store.update_job("j" + padded, status="done")   # names nothing: changes nothing
+        self.assertEqual(self.store.get_job("j1")["status"], "queued")
+        self.assertEqual(_number("r", "r0"), 0)   # canonical, though no row has it
+        self.assertEqual(_number("j", "j10"), 10)
+
     def test_ids_with_more_than_18_digits_name_nothing(self):
         self.run1()
         self.store.create_job(run_id="r1", tool="codex")
         self.assertEqual(_number("r", "r" + "9" * 18), 10 ** 18 - 1)
-        self.assertEqual(_number("r", "r" + "0" * 17 + "1"), 1)
+        self.assertEqual(_number("r", "r" + "0" * 17 + "1"), -1)   # padded: not an id
         for digits in ("9" * 19, "0" * 18 + "1", "9" * 20, "1" * 400):
             self.assertEqual(_number("r", "r" + digits), -1, digits)
             self.assertIsNone(self.store.get_run("r" + digits))

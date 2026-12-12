@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import signal
@@ -11,6 +12,9 @@ from unittest import mock
 from fake_env import isolate_fake_env
 from helpers import FAKES, FIXTURES, TrioTestCase, plant_decoys
 from triolib import paths, runner
+from triolib.config import load_config
+from triolib.config import MAX_TOKENS
+from triolib.jobs import Jobs, usage_line
 from triolib.runner import answer_without_notes, notes_from, pid_alive, run_job, spawn_runner
 from triolib.store import Store
 from triolib.usage import Usage
@@ -293,6 +297,95 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(run_job(child), "done")
         self.assertEqual(self.get(child)["usage"], Usage(14440, 0, 16))
 
+    def test_codex_follow_up_after_a_reply_that_never_reported_is_charged_one_turn(self):
+        before = Usage(2162, 24576, 67)
+        self.store.update_run("r1", status="active", parallel=5)
+        first = self.job(tool="codex", status="done", session_id="01a265b3",
+                         session_total=before)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        dead = jobs.reply(first, "go on")["id"]   # its runner is gone: the sweep fails it
+        self.assertEqual(jobs.wait([dead], timeout=0)[0]["status"], "failed")
+        errored = jobs.reply(first, "go on")["id"]   # ends as `runner error`
+        self.store.update_job(errored, status="failed", error="runner error: boom")
+        child = jobs.reply(first, "and on")
+        self.assertEqual(child["parent"], errored)
+        os.environ["FAKE_FIXTURE"] = str(FIXTURES / "codex-resume-schema.jsonl")
+        self.assertEqual(run_job(child["id"]), "done")
+        self.assertEqual(self.get(child["id"])["usage"], Usage(14440, 0, 16))
+
+    def test_a_nul_in_an_answer_or_a_note_does_not_stop_the_next_job(self):
+        self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
+                              manager_tier="low")
+        self.replies({"match": "first", "text": "the port is\u0000 8080\n"
+                                                "NOTES FOR TEAMMATES:\nuse port\u0000 8080"})
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        first = jobs.start("r1", "claude", "first")["id"]
+        self.assertEqual(run_job(first), "done")
+        self.assertIn("\x00", self.get(first)["result"])   # the answer itself is kept as it came
+        for tool in ("claude", "codex", "antigravity"):
+            later = jobs.start("r1", tool, "use the answer: " + self.get(first)["result"])["id"]
+            self.assertEqual(run_job(later), "done", self.get(later)["error"])
+
+    def test_a_codex_turn_that_fails_after_reporting_keeps_its_session_total(self):
+        self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
+                              manager_tier="low")
+        self.replies({"text": "done\nNOTES FOR TEAMMATES:\nsee the log"})   # 100 + 10 a turn
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        first = jobs.start("r1", "codex", "first")["id"]
+        self.assertEqual(run_job(first), "done")
+        second = jobs.reply(first, "go on")["id"]
+        with mock.patch.object(Store, "post", side_effect=RuntimeError("disk gone")):
+            self.assertEqual(run_job(second), "failed")   # after the tool reported its total
+        self.assertEqual(self.get(second)["session_total"], Usage(200, 0, 20))
+        third = jobs.reply(first, "and on")["id"]
+        self.assertEqual(run_job(third), "done")
+        self.assertEqual(self.get(third)["usage"], Usage(100, 0, 10))
+        self.assertEqual(jobs.status("r1")["runs"][0]["used"], 330)
+
+    def test_a_codex_count_reported_too_low_never_lowers_the_session_total(self):
+        turns = ((100, 10), (-1, 20), (200, 30))   # turn two reports a negative input count
+        fixture = self.tmp / "fixture.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        self.addCleanup(os.environ.pop, "FAKE_FIXTURE", None)
+        self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
+                              manager_tier="low")
+        for fail_on_notes in (False, True):
+            jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+            ids = []
+            for n, (fresh, output) in enumerate(turns):
+                fixture.write_text("\n".join(json.dumps(e) for e in (
+                    {"type": "thread.started", "thread_id": "t1"},
+                    {"type": "item.completed", "item": {
+                        "type": "agent_message", "text": "ok\nNOTES FOR TEAMMATES:\nsee it"}},
+                    {"type": "turn.completed", "usage": {
+                        "input_tokens": fresh, "cached_input_tokens": 0,
+                        "output_tokens": output}})) + "\n")
+                ids.append(jobs.start("r1", "codex", "first")["id"] if n == 0
+                           else jobs.reply(ids[0], "go on")["id"])
+                failing = fail_on_notes and n == 1
+                with mock.patch.object(Store, "post", side_effect=RuntimeError("disk gone")) \
+                        if failing else contextlib.nullcontext():
+                    self.assertEqual(run_job(ids[-1]), "failed" if failing else "done")
+            self.assertEqual(self.get(ids[1])["session_total"], Usage(100, 0, 20), fail_on_notes)
+            self.assertEqual(sum(jobs.counted(self.get(j)) for j in ids), 230, fail_on_notes)
+
+    def test_after_the_lookup_the_runner_uses_the_stored_job_id(self):
+        j = self.job()
+        get_job = Store.get_job
+        alias = lambda store, job_id: get_job(store, j if job_id == "job-one" else job_id)
+        claimed = []
+
+        def boom(job):
+            claimed.append(self.get(j)["status"])
+            raise RuntimeError("boom")
+
+        with mock.patch.object(Store, "get_job", alias), \
+                mock.patch.object(runner._Job, "run", boom):
+            self.assertEqual(run_job("job-one"), "failed")
+        self.assertEqual(claimed, ["running"])
+        job = self.get(j)
+        self.assertEqual((job["status"], job["error"]), ("failed", "runner error: boom"))
+
     def test_codex_follow_up_that_never_started_keeps_the_session_total(self):
         before = Usage(2162, 24576, 67)
         parent = self.job(tool="codex", status="done", session_id="01a265b3",
@@ -442,6 +535,13 @@ class RefusalTests(RunnerTestCase):
     @staticmethod
     def flag(argv, name):
         return argv[argv.index(name) + 1] if name in argv else None
+
+    def test_a_nul_in_a_refused_action_never_reaches_the_command_line(self):
+        self.deny('"com\\u0000mand"')   # JSON: the fake decodes it
+        self.replies({"match": "was refused", "text": "the answer"})
+        j = self.job(tool="antigravity", read_only=True)
+        self.assertEqual(run_job(j), "done", self.get(j)["error"])
+        self.assertEqual(self.flag(self.calls()[1], "-p"), ASK_AGAIN)
 
     def test_refused_once_asks_again(self):
         self.deny("command")
@@ -609,6 +709,123 @@ class RefusalTests(RunnerTestCase):
         [msg] = self.store.messages(self.run_row["id"])
         self.assertEqual((msg["sender"], msg["body"]), (f"antigravity:{j}", "port 9"))
         self.assertEqual(self.get(j)["result"], "done\nNOTES FOR TEAMMATES:\nport 9")
+
+
+class LoneSurrogateTests(RunnerTestCase):
+    """A tool's JSON may hold an unpaired surrogate escape (`"\\ud83d"`); sqlite cannot store
+    one, so it is replaced with U+FFFD where it enters and the job ends as it would have."""
+
+    TOOLS = ("claude", "codex", "antigravity")
+
+    def fixture(self, *events):
+        path = self.tmp / "fixture.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))   # ASCII: escapes kept
+        os.environ["FAKE_FIXTURE"] = str(path)
+        self.addCleanup(os.environ.pop, "FAKE_FIXTURE", None)
+
+    def test_answer_notes_session_and_total_are_kept(self):
+        self.replies({"text": "fine \ud83d\nNOTES FOR TEAMMATES:\nport \udc00 8080"})
+        for tool in self.TOOLS:
+            j = self.job(tool=tool)
+            self.assertEqual(run_job(j), "done", (tool, self.get(j)["error"]))
+            job = self.get(j)
+            self.assertEqual(job["result"], "fine �\nNOTES FOR TEAMMATES:\nport � 8080")
+            self.assertTrue(job["session_id"], tool)
+            self.assertEqual(job["usage"], Usage(100, 0, 10), tool)
+            if tool == "codex":
+                self.assertEqual(job["session_total"], Usage(100, 0, 10))
+        self.assertEqual([m["body"] for m in self.store.messages("r1")],
+                         ["port � 8080"] * 3)
+
+    def test_strings_inside_a_structured_answer(self):
+        self.replies({"structured": {"a": "x\ud83d", "\udc00k": ["y\ud800", {"b": "\udfff"}]}})
+        wanted = {"a": "x�", "�k": ["y�", {"b": "�"}]}
+        for tool in self.TOOLS:
+            j = self.job(tool=tool, schema={"type": "object"})
+            self.assertEqual(run_job(j), "done", (tool, self.get(j)["error"]))
+            self.assertEqual(self.get(j)["structured"], wanted, tool)
+
+    def test_error_text(self):
+        self.fixture({"type": "system", "subtype": "init", "session_id": "s1"},
+                     {"type": "result", "is_error": True, "result": "broke \ud83d",
+                      "session_id": "s1", "usage": {"input_tokens": 5, "output_tokens": 1}})
+        j = self.job(tool="claude")
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual((self.get(j)["error"], self.get(j)["session_id"]),
+                         ("broke �", "s1"))
+        self.fixture({"type": "thread.started", "thread_id": "t1"},
+                     {"type": "error", "message": "broke \udc00"},
+                     {"type": "turn.failed", "error": {"message": "failed \ud800 too"}})
+        j = self.job(tool="codex")
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual((self.get(j)["error"], self.get(j)["session_id"]),
+                         ("failed � too", "t1"))
+
+    def test_refused_action_names(self):
+        os.environ["FAKE_DENY"] = json.dumps("always:com\ud83dmand")
+        self.addCleanup(os.environ.pop, "FAKE_DENY", None)
+        j = self.job(tool="antigravity", read_only=True)
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["error"],
+                         "antigravity was refused permission for com�mand and gave no "
+                         "answer (a headless job cannot approve it)")
+        second = json.loads(self.fake_log.read_text().splitlines()[1])["argv"]
+        self.assertIn("(com�mand)", second[second.index("-p") + 1])
+
+
+class UsageFigureTests(RunnerTestCase):
+    """Token counts from a tool's stream are bounded before they are counted or stored."""
+
+    def counts_after(self, fresh, output):
+        self.store.update_run("r1", ceiling=1000)
+        self.replies({"fresh": fresh, "output": output})
+        jobs = Jobs(store=self.store, config=load_config())
+        for tool in ("claude", "codex", "antigravity"):
+            j = self.job(tool=tool)
+            self.assertEqual(run_job(j), "done", self.get(j)["error"])
+        status = jobs.status("r1")["runs"][0]
+        return jobs, status, [job["usage"] for job in self.store.list_jobs("r1")]
+
+    def test_negative_counts_count_as_zero(self):
+        jobs, status, usages = self.counts_after(-10 ** 9, 10)
+        self.assertEqual(usages, [Usage(0, 0, 10)] * 3)
+        self.assertEqual((status["used"], status["remaining"]), (30, 970))
+
+    def test_counts_too_long_to_convert_count_as_the_largest_figure(self):
+        big, neg = "9" * 4301, "-" + "9" * 4301   # past Python's int conversion limit
+        streams = {
+            "claude": ['{"type":"system","subtype":"init","session_id":"s1"}',
+                       '{"type":"result","result":"the answer","session_id":"s1","usage":'
+                       f'{{"input_tokens":{big},"output_tokens":{neg}}}}}'],
+            "codex": ['{"type":"thread.started","thread_id":"t1"}',
+                      '{"type":"item.completed","item":{"type":"agent_message",'
+                      '"text":"the answer"}}',
+                      f'{{"type":"turn.completed","usage":{{"input_tokens":{big},'
+                      f'"cached_input_tokens":{neg},"output_tokens":{neg}}}}}'],
+            "antigravity": ['{"event":"init","conversation_id":"c1"}',
+                            '{"event":"step_update","step_update":{"step_type":"agent_response",'
+                            '"step_index":1,"state":"DONE","text_delta":"the answer","usage":'
+                            f'{{"input_tokens":{big},"output_tokens":{neg}}}}}}}',
+                            '{"event":"result","result":{"status":"SUCCESS",'
+                            '"response":"the answer"}}'],
+        }
+        fixture = self.tmp / "fixture.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        self.addCleanup(os.environ.pop, "FAKE_FIXTURE", None)
+        for tool, lines in streams.items():
+            fixture.write_text("\n".join(lines) + "\n")
+            j = self.job(tool=tool)
+            self.assertEqual(run_job(j), "done", (tool, self.get(j)["error"]))
+            job = self.get(j)
+            self.assertEqual((job["result"], job["usage"]),
+                             ("the answer", Usage(MAX_TOKENS, 0, 0)), tool)
+
+    def test_huge_counts_count_as_the_largest_figure(self):
+        jobs, status, usages = self.counts_after(10 ** 400, 10)
+        self.assertEqual(usages, [Usage(MAX_TOKENS, 0, 10)] * 3)
+        self.assertEqual(status["remaining"], 0)
+        self.assertIn("used", usage_line(status))   # neither raises
+        self.assertEqual(jobs.usage_by_day(1)[0]["jobs"], 3)
 
 
 class ExitGraceTests(RunnerTestCase):

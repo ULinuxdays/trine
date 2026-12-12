@@ -365,6 +365,37 @@ class BadInputTests(McpTestCase):
         self.assertEqual(self.refused("cancel", {"job": "j²"}), "no such job j²")
         self.assertEqual(self.refused("wait", {"jobs": ["j\u0661"]}), "no such job j\u0661")
 
+    def test_padded_ids_answer_like_ids_that_do_not_exist(self):
+        self.run_and_job()
+        self.store.update_job("j1", status="done", session_id="s1")
+        for run_id in ("r01", "r001"):
+            self.assertEqual(self.refused("delegate", {"run": run_id, "tool": "codex",
+                                                       "task": "t"}), f"no such run {run_id}")
+            self.assertEqual(self.refused("status", {"run": run_id}), f"no such run {run_id}")
+            self.assertEqual(self.refused("board_post", {"run": run_id, "body": "a"}),
+                             f"no such run {run_id}")
+            self.assertEqual(self.refused("board_read", {"run": run_id}), f"no such run {run_id}")
+            in_run = dict(self.ctx, run=run_id)   # the run named by the agent's environment
+            self.assertEqual(self.refused("board_post", {"body": "a"}, ctx=in_run),
+                             f"no such run {run_id}")
+            self.assertEqual(self.refused("status", {}, ctx=in_run), f"no such run {run_id}")
+        for job_id in ("j01", "j001"):
+            self.assertEqual(self.refused("cancel", {"job": job_id}), f"no such job {job_id}")
+            self.assertEqual(self.refused("wait", {"jobs": [job_id]}), f"no such job {job_id}")
+            self.assertEqual(self.refused("reply", {"job": job_id, "message": "m"}),
+                             f"no such job {job_id}")
+        self.assertEqual([j["id"] for j in self.store.list_jobs("r1")], ["j1"])
+        self.assertEqual(self.store.messages("r1"), [])
+
+    def test_board_uses_the_stored_run_id(self):
+        self.ok("team_start", {"mode": "lead"})
+        get_run = self.store.get_run
+        self.store.get_run = lambda run_id: get_run("r1" if run_id == "run-one" else run_id)
+        self.ok("board_post", {"run": "run-one", "body": "a"})
+        self.assertEqual([m["body"] for m in self.store.messages("r1")], ["a"])
+        read = json.loads(self.ok("board_read", {"run": "run-one"}))
+        self.assertEqual([m["body"] for m in read["messages"]], ["a"])
+
     def test_team_start_needs_an_existing_folder(self):
         missing = self.tmp / "missing"
         self.assertEqual(self.refused("team_start", {"mode": "lead", "cwd": str(missing)}),

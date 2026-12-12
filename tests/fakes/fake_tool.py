@@ -13,7 +13,8 @@ SIGTERM and sleeps that long; FAKE_LINGER=<seconds> sleeps after the last line b
 exiting. Every call is logged to FAKE_LOG.
 FAKE_DENY=<action> makes antigravity's first call play a refused tool call (an empty answer with
 denied_actions, exit 0, the headless notice on stderr) and answer normally on a call that carries
---conversation; FAKE_DENY=always:<action> refuses every call. A refused call exits 0 whatever
+--conversation; FAKE_DENY=always:<action> refuses every call; a FAKE_DENY that starts with
+'"' is a JSON string, decoded first. A refused call exits 0 whatever
 FAKE_EXIT says (FAKE_STDERR is still written), so FAKE_EXIT reaches only the calls that answer.
 """
 import fcntl
@@ -135,6 +136,8 @@ def refused_events(reply, sid, action):
 def refusal(tool, args):
     """The refused action when this call is to play a refusal, else None."""
     deny = os.environ.get("FAKE_DENY") or ""
+    if deny.startswith('"'):   # a JSON string: an action name an environment cannot hold
+        deny = json.loads(deny)
     if tool != "antigravity" or not deny:
         return None
     if deny.startswith("always:"):

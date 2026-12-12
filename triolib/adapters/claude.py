@@ -1,12 +1,14 @@
 import json
 
+from triolib.config import MAX_TOKENS
 from triolib.usage import Usage
-from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id
+from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id,
+                   structured_answer)
 
 
 def _usage(u: dict) -> Usage:
-    return Usage(as_int(u.get("input_tokens")) + as_int(u.get("cache_creation_input_tokens")),
-                 as_int(u.get("cache_read_input_tokens")),
+    fresh = as_int(u.get("input_tokens")) + as_int(u.get("cache_creation_input_tokens"))
+    return Usage(min(fresh, MAX_TOKENS), as_int(u.get("cache_read_input_tokens")),
                  as_int(u.get("output_tokens")))
 
 
@@ -48,10 +50,11 @@ class ClaudeAdapter(Adapter):
         elif kind == "result":
             state.finished = True
             if isinstance(event.get("usage"), dict):
-                state.usage = _usage(event["usage"])
+                # never below what was metered live: an empty or partial usage is no reason
+                state.usage = state.usage.at_least(_usage(event["usage"]))
             if isinstance(event.get("result"), str):
                 state.text = event["result"]
             if isinstance(event.get("structured_output"), dict):
-                state.structured = event["structured_output"]
+                state.structured = structured_answer(event["structured_output"])
             if event.get("is_error"):
                 state.error = state.text or str(event.get("subtype") or "claude reported an error")

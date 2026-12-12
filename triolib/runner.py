@@ -117,11 +117,11 @@ def run_job(job_id: str, cancel: "threading.Event | None" = None) -> str:
                 raise LookupError(f"unknown job {job_id!r}")
             if job["status"] != "queued":
                 return job["status"]   # already running or ended: never revive it
-            store.update_job(job_id, status="running", pid=os.getpid(), started=time.time())
+            store.update_job(job["id"], status="running", pid=os.getpid(), started=time.time())
         try:
             return _Job(store, job, cancel or threading.Event()).run()
         except Exception as e:
-            store.update_job(job_id, status="failed", error=f"runner error: {e}",
+            store.update_job(job["id"], status="failed", error=f"runner error: {e}",
                              finished=time.time())
             return "failed"
     finally:
@@ -142,6 +142,7 @@ class _Job:
         self.before = Usage()   # what the job's earlier turn reported, if it had one
         self.refusal = ""   # the actions refused on the first turn, once the job asked again
         self.base = Usage()   # what a resumed cumulative session had already counted
+        self.saved_total = None   # the session total last written with the usage
         if self.adapter.cumulative and job["parent"]:
             parent = store.get_job(job["parent"])
             self.base = (parent and parent["session_total"]) or Usage()
@@ -224,7 +225,7 @@ class _Job:
 
     def ask_again(self, spec: JobSpec) -> "str | None":
         """The job's one extra turn: ask the same session for an answer without the refused call."""
-        actions = ", ".join(self.state.denied)
+        actions = ", ".join(self.state.denied).replace("\x00", "")   # it goes on a command line
         with open(paths.log_path(self.id), "a") as log:
             log.write(f"trio: tool call refused ({actions}); asking once more for an answer\n")
         session_id = self.state.session_id
@@ -303,11 +304,26 @@ class _Job:
             return self.state.usage if self.state.usage != Usage() else self.before
         return self.before + self.state.usage
 
+    def session_total(self) -> Usage:
+        """The session's running total after this job's turns: what the tool reports, never
+        below what the session had counted before (a missing or negative count reads as 0)."""
+        return self.total().at_least(self.base)
+
     def save_usage(self) -> None:
-        usage = self.total().minus(self.base) if self.adapter.cumulative else self.total()
-        if usage != self.usage:
-            self.usage = usage
-            self.store.update_job(self.id, usage=usage)
+        total = self.total()
+        if not self.adapter.cumulative:
+            if total != self.usage:
+                self.usage = total
+                self.store.update_job(self.id, usage=total)
+            return
+        if total == Usage():
+            return   # nothing reported yet: the row keeps the session total it started with
+        # The job's share and the session's running total are written together: a runner
+        # that fails or dies after this still hands the right base to the next reply.
+        usage, total = total.minus(self.base), self.session_total()
+        if (usage, total) != (self.usage, self.saved_total):
+            self.usage, self.saved_total = usage, total
+            self.store.update_job(self.id, usage=usage, session_total=total)
 
     def outcome(self, returncode: int, err_file: Path) -> "tuple[str, str]":
         if returncode == 0 and not self.state.error and self.state.text.strip():
@@ -336,7 +352,7 @@ class _Job:
                       finished=time.time())
         if self.adapter.cumulative:
             # A turn that reported nothing, or never ran, leaves the session's total where it was.
-            ended_with = self.total() if ran and self.total() != Usage() else self.base
+            ended_with = self.session_total() if ran and self.total() != Usage() else self.base
             fields["session_total"] = ended_with
         notes = "" if self.job["schema"] is not None else notes_from(text)
         if notes:

@@ -625,6 +625,20 @@ class InspectTests(CliTestCase):
             for key, value in (("TRIO_JOB", job), ("TRIO_RUN", run)):
                 self.assertIn("run r1 ", self.ok("status", **{key: value}), key)
 
+    def test_padded_ids_name_nothing(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t")
+        store.create_job(run_id="r1", tool="codex", status="queued")
+        for run, job in (("r01", "j01"), ("r001", "j001")):
+            self.assertEqual(self.fails("status", run), f"trio: no such run {run}\n")
+            self.assertEqual(self.fails("log", job), f"trio: no such job {job}\n")
+            self.assertEqual(self.fails("stop", run), f"trio: no such run {run}\n")
+            self.assertEqual(self.fails("stop", job), f"trio: no such job {job}\n")
+            self.assertEqual(self.fails("cap", run, "5k"), f"trio: no such run {run}\n")
+        self.assertEqual((store.get_run("r1")["status"], store.get_run("r1")["ceiling"]),
+                         ("active", 0))
+        self.assertEqual(store.get_job("j1")["status"], "queued")
+
     def test_a_damaged_database_is_one_line(self):
         store = Store()
         store.create_run(cwd=str(self.work), task="t")

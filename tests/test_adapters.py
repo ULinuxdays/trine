@@ -4,6 +4,8 @@ from pathlib import Path
 
 from helpers import FIXTURES
 from triolib.adapters import JobSpec, ParseState, get_adapter
+from triolib.adapters.base import as_int, parse_line
+from triolib.config import MAX_TOKENS
 from triolib.usage import Usage
 
 SCHEMA = {"type": "object", "properties": {"filename": {"type": "string"}}}
@@ -115,6 +117,95 @@ class RobustnessTests(unittest.TestCase):
             {"event": "result", "result": {"status": "ERROR", "response": ""}}))
         self.assertTrue(state.error)
 
+
+    def test_lone_surrogates_are_replaced_at_any_depth(self):
+        depth = 900   # about as deep as the JSON parser goes
+        line = '{"type":"result","result":"a\\ud83d","x":' + "[" * depth + '"\\udc00"' \
+            + "]" * depth + "}"
+        event = parse_line(line)
+        self.assertEqual(event["result"], "a�")
+        inner = event["x"]
+        for _ in range(depth - 1):
+            inner = inner[0]
+        self.assertEqual(inner, ["�"])
+        paired = parse_line('{"t":"\\ud83d\\ude00 \\\\ud83d"}')   # a pair, and escaped text
+        self.assertEqual(paired, {"t": "\U0001F600 \\ud83d"})
+
+
+class UsageFigureTests(unittest.TestCase):
+    """A token count is a whole number from 0 to MAX_TOKENS, whatever the stream says."""
+
+    def test_an_integer_too_long_to_convert_is_never_made_up_in_a_structured_answer(self):
+        big = "9" * 4301
+        lines = {
+            "claude": '{"type":"result","result":"the answer","structured_output":'
+                      f'{{"n":{big},"m":{"7" * 400}}},"usage":{{"input_tokens":{big}}}}}',
+            "agy": '{"event":"result","result":{"status":"SUCCESS","response":"the answer",'
+                   f'"structured_output":{{"n":[{big}],"m":{"7" * 400}}}}}}}',
+        }
+        for tool, line in lines.items():
+            state = ParseState()
+            get_adapter(tool).feed(state, line)
+            self.assertEqual((state.text, state.finished), ("the answer", True), tool)
+            self.assertIsNone(state.structured, tool)   # it cannot be kept as it came
+        state = ParseState()
+        get_adapter("claude").feed(state, lines["claude"])
+        self.assertEqual(state.usage, Usage(MAX_TOKENS, 0, 0))
+        state = ParseState()   # one that converts is kept exactly
+        get_adapter("claude").feed(state, '{"type":"result","result":"x","structured_output":'
+                                          f'{{"m":{"7" * 400}}}}}')
+        self.assertEqual(state.structured, {"m": int("7" * 400)})
+        state = ParseState()   # Codex reads its structured answer from the text
+        get_adapter("codex").feed(state, json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": f'{{"n": {big}}}'}}))
+        self.assertIsNone(state.structured)
+
+    def test_as_int(self):
+        for value, wanted in ((5, 5), (0, 0), (-1, 0), (-10 ** 9, 0), (MAX_TOKENS, MAX_TOKENS),
+                              (MAX_TOKENS + 1, MAX_TOKENS), (10 ** 400, MAX_TOKENS),
+                              (-10 ** 400, 0), ("12", 0), (1.5, 0), (None, 0), (True, 0),
+                              ([3], 0)):
+            self.assertEqual(as_int(value), wanted, value)
+
+    def test_each_adapter_bounds_its_counts(self):
+        big, neg = 10 ** 400, -10 ** 9
+        lines = {
+            "claude": [{"type": "assistant", "message": {"id": "m1", "usage": {
+                "input_tokens": big, "cache_creation_input_tokens": neg,
+                "cache_read_input_tokens": neg, "output_tokens": neg}}}],
+            "codex": [{"type": "turn.completed", "usage": {
+                "input_tokens": big, "cached_input_tokens": neg, "output_tokens": neg}}],
+            "agy": [{"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_index": 1, "state": "DONE",
+                "usage": {"input_tokens": big, "cache_read_tokens": neg,
+                          "output_tokens": neg}}}],
+        }
+        for tool, events in lines.items():
+            state = ParseState()
+            for event in events:
+                get_adapter(tool).feed(state, json.dumps(event))
+            self.assertEqual(state.usage, Usage(MAX_TOKENS, 0, 0), tool)
+
+    def claude_metered(self):
+        state, adapter = ParseState(), get_adapter("claude")
+        adapter.feed(state, json.dumps({"type": "assistant", "message": {
+            "id": "m1", "usage": {"input_tokens": 90000, "cache_read_input_tokens": 300,
+                                  "output_tokens": 5}}}))
+        self.assertEqual(state.usage, Usage(90000, 300, 5))
+        return state, adapter
+
+    def test_an_empty_or_missing_final_usage_keeps_what_was_metered(self):
+        for final in ({"usage": {}}, {}, {"usage": None}, {"usage": {"output_tokens": "x"}}):
+            state, adapter = self.claude_metered()
+            adapter.feed(state, json.dumps({"type": "result", "result": "ok", **final}))
+            self.assertEqual(state.usage, Usage(90000, 300, 5), final)
+            self.assertTrue(state.finished)
+
+    def test_the_final_usage_raises_what_was_metered_but_never_lowers_it(self):
+        state, adapter = self.claude_metered()
+        adapter.feed(state, json.dumps({"type": "result", "result": "ok", "usage": {
+            "input_tokens": 90100, "cache_read_input_tokens": 0, "output_tokens": 113}}))
+        self.assertEqual(state.usage, Usage(90100, 300, 113))
 
 
 class RefusalTests(unittest.TestCase):

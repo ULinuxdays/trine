@@ -128,7 +128,7 @@ class Jobs:
         return self.store.create_run(cwd=cwd, task=task, **fields)
 
     def stop_run(self, run_id) -> dict:
-        self._get_run(run_id)
+        run_id = self._get_run(run_id)["id"]   # from here on the stored id, never the caller's
         self.store.update_run(run_id, status="stopped")   # first, so no new job slips in
         for job in self.store.list_jobs(run_id):
             if job["status"] in ACTIVE:
@@ -136,12 +136,13 @@ class Jobs:
         return self.store.get_run(run_id)
 
     def finish_run(self, run_id) -> dict:
-        self._get_run(run_id)
+        run_id = self._get_run(run_id)["id"]
         self.store.update_run(run_id, status="done")
         return self.store.get_run(run_id)
 
     def set_cap(self, run_id, tokens: int) -> dict:
         run = self._get_run(run_id)
+        run_id = run["id"]
         tokens = parse_tokens(tokens)
         if tokens < 0:
             raise TrioError(f"cap must be 0 (no ceiling) or more tokens, not {tokens}")
@@ -168,10 +169,10 @@ class Jobs:
             limit = run["worker_tier"] if role == "worker" else run["manager_tier"]
             chosen = tier or limit
             if TIERS.index(chosen) > TIERS.index(limit):
-                note = f"tier {chosen} is above the {role} limit for run {run_id}; using {limit}"
+                note = f"tier {chosen} is above the {role} limit for run {run['id']}; using {limit}"
                 chosen = limit
             ro = bool(read_only) if role == "worker" else True
-            shown = self.store.messages(run_id, limit=BOARD_LINES) if board else None
+            shown = self.store.messages(run["id"], limit=BOARD_LINES) if board else None
             return dict(tool=tool, role=role, tier=chosen, read_only=ro, schema=schema,
                         prompt=team.brief(run, role, task, cap, shown, read_only=ro,
                                           tool_note=get_adapter(tool).read_only_note,
@@ -196,8 +197,11 @@ class Jobs:
                 raise TrioError(f"job {last['id']} has no session to continue")
 
         def fields(run, cap):
+            # It starts with the session's total so far: a reply that never reports one of its
+            # own (cancelled, failed, swept) still hands the right base to the next reply.
             return dict(tool=last["tool"], role=last["role"], tier=last["tier"],
                         read_only=last["read_only"], session_id=last["session_id"],
+                        session_total=last["session_total"],
                         parent=last["id"], schema=schema, prompt=FOLLOW_UP + message)
 
         return self._launch(named["run_id"], message, fields, check)
@@ -216,12 +220,15 @@ class Jobs:
                 check()
             run, cap = self._admit(run_id, text)
             built = fields(run, cap)
+            # A command-line argument cannot hold NUL: one in a task, an answer or a note
+            # would make the job unstartable.
+            built["prompt"] = built["prompt"].replace("\x00", "")
             size = len(built["prompt"].encode("utf-8"))
             if size > MAX_BRIEF_BYTES:
                 raise TrioError(f"the brief for this job would be {size} bytes "
                                 f"(limit {MAX_BRIEF_BYTES}); shorten the task or put the "
                                 "details in a file")
-            job = self.store.create_job(run_id=run_id, cap=cap, status="queued", **built)
+            job = self.store.create_job(run_id=run["id"], cap=cap, status="queued", **built)
         try:
             pid = self.spawn(job["id"])
         except OSError as e:
@@ -235,6 +242,7 @@ class Jobs:
         """Checks 2-5 of the refusal order, the day ceiling after the task size; returns the
         run and the new job's cap."""
         run = self._get_run(run_id)
+        run_id = run["id"]
         if run["status"] != "active":
             raise TrioError(f"run {run_id} is {run['status']}")
         size = len(text.encode("utf-8"))
@@ -262,8 +270,7 @@ class Jobs:
         return run, max(1, min(int(ceiling * self.config["job_share"]), left))
 
     def wait(self, job_ids: list, timeout: "float | None" = None) -> list:
-        for job_id in job_ids:
-            self._get_job(job_id)
+        job_ids = [self._get_job(job_id)["id"] for job_id in job_ids]
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             jobs = [self.store.get_job(j) for j in job_ids]
@@ -280,7 +287,7 @@ class Jobs:
             time.sleep(pause)
 
     def cancel(self, job_id) -> dict:
-        self._get_job(job_id)
+        job_id = self._get_job(job_id)["id"]   # the runner's command line holds the stored id
         with self.store.transaction():   # a runner cannot claim the job meanwhile
             job = self.store.get_job(job_id)
             if job["status"] in TERMINAL:

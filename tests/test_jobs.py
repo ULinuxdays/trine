@@ -152,6 +152,18 @@ class StartTests(JobsTestCase):
         self.assertIn("[user] note 05", prompt)
         self.assertNotIn("note 04", prompt)
 
+    def test_nul_never_reaches_a_prompt(self):
+        self.jobs.start_run("lead")
+        self.store.post("r1", "claude:j9", "use port\x00 8080")
+        job = self.jobs.start("r1", "codex", "do\x00 x")
+        self.assertNotIn("\x00", job["prompt"])
+        self.assertIn("[claude:j9] use port 8080", job["prompt"])
+        self.assertIn("do x", job["prompt"])
+        self.finish(job["id"], session_id="s1")
+        follow_up = self.jobs.reply(job["id"], "now\x00 fix it")
+        self.assertEqual(follow_up["prompt"],
+                         "Follow-up from the agent that briefed you:\nnow fix it")
+
     def test_board_can_be_hidden(self):
         self.jobs.start_run("council")
         self.store.post("r1", "codex:j9", "secret answer")
@@ -346,6 +358,14 @@ class ReplyTests(JobsTestCase):
         self.assertEqual(job["prompt"], "Follow-up from the agent that briefed you:\nnow fix it")
         self.assertEqual(job["cap"], 102000)
         self.assertEqual(self.spawn.calls, ["j1", "j2"])
+
+    def test_a_reply_starts_with_the_session_total_of_the_job_it_replies_to(self):
+        total = Usage(5000, 100, 50)
+        self.finish("j1", session_id="s1", session_total=total)
+        self.assertEqual(self.jobs.reply("j1", "again")["session_total"], total)
+        self.jobs.cancel("j2")   # cancelled while queued: it never reports a total of its own
+        job = self.jobs.reply("j1", "and again")
+        self.assertEqual((job["parent"], job["session_total"]), ("j2", total))
 
     def test_resumes_from_newest_job_in_session(self):
         self.finish("j1", session_id="s1")
@@ -564,6 +584,66 @@ class CancelTests(JobsTestCase):
     def test_unknown_job(self):
         with self.assertRaisesRegex(TrioError, "^no such job j9$"):
             self.jobs.cancel("j9")
+
+
+class PaddedIdTests(JobsTestCase):
+    """Only the canonical spelling is an id: `r01` and `j01` answer like ids that do not exist."""
+
+    def setUp(self):
+        super().setUp()
+        self.jobs.start_run("lead")
+        self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", status="running")
+
+    def test_padded_ids_name_nothing(self):
+        for run_id in ("r01", "r001", "r00"):
+            for call in (lambda: self.jobs.start(run_id, "codex", "b"),
+                         lambda: self.jobs.stop_run(run_id),
+                         lambda: self.jobs.finish_run(run_id),
+                         lambda: self.jobs.set_cap(run_id, 5),
+                         lambda: self.jobs.status(run_id)):
+                with self.assertRaises(TrioError) as e:
+                    call()
+                self.assertEqual(str(e.exception), f"no such run {run_id}")
+        for job_id in ("j01", "j001"):
+            for call in (lambda: self.jobs.cancel(job_id),
+                         lambda: self.jobs.reply(job_id, "more"),
+                         lambda: self.jobs.wait([job_id], timeout=0)):
+                with self.assertRaises(TrioError) as e:
+                    call()
+                self.assertEqual(str(e.exception), f"no such job {job_id}")
+        self.assertEqual([(j["id"], j["run_id"], j["status"]) for j in self.store.list_jobs("r1")],
+                         [("j1", "r1", "running")])
+        self.assertEqual(self.store.get_run("r1")["status"], "active")
+        self.assertIsNone(self.spawn.procs[0].poll())
+
+    def aliases(self):
+        """A store whose lookups also take another spelling: what Jobs does after a lookup
+        must use the stored id, never the caller's string."""
+        get_run, get_job = self.store.get_run, self.store.get_job
+        self.store.get_run = lambda run_id: get_run("r1" if run_id == "run-one" else run_id)
+        self.store.get_job = lambda job_id: get_job("j1" if job_id == "job-one" else job_id)
+
+    def test_after_a_lookup_the_stored_run_id_is_used(self):
+        self.aliases()
+        self.jobs.start("run-one", "claude", "b")
+        self.assertEqual(self.store.get_job("j2")["run_id"], "r1")
+        with self.assertRaisesRegex(TrioError, "^run r1 already has 2 jobs running"):
+            self.jobs.start("run-one", "claude", "c")
+        self.assertEqual(self.jobs.set_cap("run-one", 900)["id"], "r1")
+        self.assertEqual(self.jobs.stop_run("run-one")["status"], "stopped")
+        self.assertEqual(self.spawn.procs[0].wait(5), -15)
+        self.assertEqual(self.store.get_job("j2")["status"], "cancelled")
+        self.assertEqual(self.jobs.status("run-one")["runs"][0]["id"], "r1")
+
+    def test_after_a_lookup_the_stored_job_id_is_used(self):
+        self.aliases()
+        job = self.jobs.cancel("job-one")
+        self.assertEqual(self.spawn.procs[0].wait(5), -15)   # its runner was signalled
+        self.assertEqual((job["id"], job["status"]), ("j1", "running"))
+        self.finish("j1", session_id="s1")
+        self.assertEqual([j["id"] for j in self.jobs.wait(["job-one"], timeout=0)], ["j1"])
+        self.assertEqual(self.jobs.reply("job-one", "more")["run_id"], "r1")
 
 
 class RunControlTests(JobsTestCase):

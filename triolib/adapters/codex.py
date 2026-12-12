@@ -1,7 +1,8 @@
 import json
 
 from triolib.usage import Usage
-from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id
+from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id,
+                   without_lone_surrogates)
 
 
 class CodexAdapter(Adapter):
@@ -36,7 +37,9 @@ class CodexAdapter(Adapter):
                     parsed = json.loads(state.text)
                 except (ValueError, RecursionError):
                     parsed = None
-                state.structured = parsed if isinstance(parsed, dict) else None
+                # the answer's own JSON may hold a lone surrogate escape too
+                state.structured = without_lone_surrogates(parsed) \
+                    if isinstance(parsed, dict) else None
         elif kind == "turn.completed":
             state.finished = True
             if state.text.strip():   # an answer after an error: the error was recovered from

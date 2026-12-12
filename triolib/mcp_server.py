@@ -201,9 +201,10 @@ def _run_for(jobs, ctx, args) -> str:
     run_id = args.get("run") or ctx.get("run")
     if not run_id:
         raise ArgError("a run is needed: pass 'run', such as r1")
-    if jobs.store.get_run(run_id) is None:
+    run = jobs.store.get_run(run_id)
+    if run is None:
         raise TrioError(f"no such run {run_id}")
-    return run_id
+    return run["id"]
 
 
 def _board(messages: list) -> list:

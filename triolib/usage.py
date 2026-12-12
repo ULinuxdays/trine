@@ -21,6 +21,11 @@ class Usage:
                      max(0, self.output - other.output),
                      self.estimated or other.estimated)
 
+    def at_least(self, other: "Usage") -> "Usage":
+        """Each figure the larger of the two: a later report never lowers an earlier one."""
+        return Usage(max(self.fresh, other.fresh), max(self.cached, other.cached),
+                     max(self.output, other.output), self.estimated or other.estimated)
+
     def to_dict(self) -> dict:
         return {"fresh": self.fresh, "cached": self.cached,
                 "output": self.output, "estimated": self.estimated}

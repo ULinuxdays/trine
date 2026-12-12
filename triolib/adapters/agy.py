@@ -1,7 +1,8 @@
 import json
 
 from triolib.usage import Usage
-from .base import Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id
+from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id,
+                   structured_answer)
 
 
 class AgyAdapter(Adapter):
@@ -41,7 +42,7 @@ class AgyAdapter(Adapter):
             if isinstance(result.get("response"), str):
                 state.text = result["response"].strip()
             if isinstance(result.get("structured_output"), dict):
-                state.structured = result["structured_output"]
+                state.structured = structured_answer(result["structured_output"])
             if result.get("status") != "SUCCESS":
                 state.error = f"antigravity ended with status {result.get('status')}"
             response = result.get("response")
