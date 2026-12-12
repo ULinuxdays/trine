@@ -239,6 +239,8 @@ def load_config(path: Path | None = None) -> dict:
             raise ConfigError(f"{path}: not valid UTF-8") from None
         except tomllib.TOMLDecodeError as e:
             raise ConfigError(f"{path}: not valid TOML ({e})") from None
+        except RecursionError:
+            raise ConfigError(f"{path}: not valid TOML (nested too deeply)") from None
         except OSError as e:
             raise ConfigError(f"{path}: cannot read ({e.strerror})") from None
     cfg = _merge(DEFAULTS, user)

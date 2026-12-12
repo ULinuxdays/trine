@@ -68,6 +68,18 @@ class SetupTestCase(TrioTestCase):
     def skill_files(self):
         return [d / "SKILL.md" for d in skill_dirs(self.user_home).values()]
 
+    def unreadable_config(self):
+        """A config inside a folder nobody may search; its mode is put back afterwards."""
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        folder = self.tmp / "locked"
+        folder.mkdir()
+        (folder / "config.toml").write_text("")
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        os.environ["TRIO_CONFIG"] = str(folder / "config.toml")
+        return folder / "config.toml"
+
 
 class CommandTests(SetupTestCase):
     CONFIG = {"tools": {"claude": {"bin": "/b/claude"}, "codex": {"bin": "/b/codex"},
@@ -299,6 +311,16 @@ class SetupTests(SetupTestCase):
         self.assertFalse(self.link().is_symlink())
 
 
+    def test_unreadable_config_folder_stops_setup(self):
+        path = self.unreadable_config()
+        self.assertEqual(self.setup(), 1)
+        self.assertEqual(self.lines, [f"✗ config: cannot read {path} (Permission denied)"])
+        self.assertNotIn("Traceback", "\n".join(self.lines))
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.link().is_symlink())
+        self.assertEqual(list(self.user_home.iterdir()), [])
+
+
 class RemoveTests(SetupTestCase):
     def setUp(self):
         super().setUp()
@@ -520,6 +542,14 @@ class DoctorTests(SetupTestCase):
         self.write_bins(codex=self.script("odd", "printf 'v1 \\377\\n'\n"))
         self.assertEqual(self.doctor(), 1)
         self.assertIn("✓ codex version: v1 \ufffd", self.lines)
+
+    def test_unreadable_config_folder(self):
+        path = self.unreadable_config()
+        self.assertEqual(self.doctor(), 1)
+        self.assertEqual(self.lines, [f"config: {path}",
+                                      f"✗ config: {path}: cannot read (Permission denied)"])
+        self.assertNotIn("Traceback", "\n".join(self.lines))
+        self.assertEqual(self.calls(), [])
 
     def test_broken_config(self):
         self.config_file.write_text("not toml [")

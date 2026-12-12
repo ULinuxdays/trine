@@ -298,6 +298,8 @@ def call_tool(name: str, args, jobs, ctx) -> dict:
         text, is_error = _HANDLERS[name](jobs, ctx, check_args(name, args)), False
     except (TrioError, ConfigError, ArgError, StateError) as e:
         text, is_error = str(e), True
+    except sqlite3.Error as e:
+        text, is_error = f"the state database could not be used ({e})", True
     except Exception as e:   # an agent must never see a traceback; keep serving
         text, is_error = f"internal error: {type(e).__name__}: {e}", True
     return {"content": [{"type": "text", "text": text}], "isError": is_error}

@@ -4,7 +4,7 @@ import os
 
 from helpers import TrioTestCase
 from triolib.paths import StateError
-from triolib.store import Store
+from triolib.store import Store, _number
 from triolib.usage import Usage
 
 
@@ -51,6 +51,18 @@ class StoreTests(TrioTestCase):
         for bad in ("r²", "r\u0661", "r1²", "r", "r-1", "r 1"):
             self.assertIsNone(self.store.get_run(bad), bad)
         self.assertIsNone(self.store.get_job("j²"))
+
+    def test_ids_with_more_than_18_digits_name_nothing(self):
+        self.run1()
+        self.store.create_job(run_id="r1", tool="codex")
+        self.assertEqual(_number("r", "r" + "9" * 18), 10 ** 18 - 1)
+        self.assertEqual(_number("r", "r" + "0" * 17 + "1"), 1)
+        for digits in ("9" * 19, "0" * 18 + "1", "9" * 20, "1" * 400):
+            self.assertEqual(_number("r", "r" + digits), -1, digits)
+            self.assertIsNone(self.store.get_run("r" + digits))
+            self.assertIsNone(self.store.get_job("j" + digits))
+            self.store.update_job("j" + digits, status="done")   # names nothing: changes nothing
+        self.assertEqual(self.store.get_job("j1")["status"], "queued")
 
     def test_rollback_open_transaction(self):
         self.store.rollback_open_transaction()   # nothing open: does nothing

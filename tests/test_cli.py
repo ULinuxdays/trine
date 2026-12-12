@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from fake_env import isolate_fake_env
-from helpers import TrioTestCase, plant_decoys
+from helpers import TrioTestCase, damage_database, plant_decoys
 from lookalike import LookAlikes
 from triolib import __version__, cli
 from triolib.cli import main
@@ -591,6 +591,31 @@ class InspectTests(CliTestCase):
                                  + re.escape(str(home)) + ": [^\n]+\n$")
         self.assertEqual(self.calls(), [])
 
+    def test_ids_with_too_many_digits_name_nothing(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t")
+        for digits in ("9" * 19, "9" * 20, "1" * 40):
+            run, job = f"r{digits}", f"j{digits}"
+            self.assertEqual(self.fails("status", run), f"trio: no such run {run}\n")
+            self.assertEqual(self.fails("log", job), f"trio: no such job {job}\n")
+            self.assertEqual(self.fails("stop", run), f"trio: no such run {run}\n")
+            self.assertEqual(self.fails("stop", job), f"trio: no such job {job}\n")
+            self.assertEqual(self.fails("cap", run, "5k"), f"trio: no such run {run}\n")
+            for key, value in (("TRIO_JOB", job), ("TRIO_RUN", run)):
+                self.assertIn("run r1 ", self.ok("status", **{key: value}), key)
+
+    def test_a_damaged_database_is_one_line(self):
+        store = Store()
+        store.create_run(cwd=str(self.work), task="t")
+        store.close()
+        damage_database(self.home / "trio.db")
+        for args in (("status",), ("log", "j1")):
+            out = self.trio(*args)
+            self.assertEqual((out.returncode, out.stdout), (1, ""), args)
+            self.assertRegex(out.stderr, r"^trio: the state database could not be used "
+                                         r"\([^\n]+\)\n$")
+            self.assertNotIn("Traceback", out.stderr)
+
     def test_stop_a_running_job_says_it_is_cancelling(self):
         store = self.store()
         jobs = Jobs(store=store, config=load_config(), spawn=LookAlikes(self))
@@ -777,6 +802,34 @@ class InProcessTests(CliTestCase):
             self.assertEqual(main(["frobnicate"]), 2)
         self.assertIn("usage:", err.getvalue())
 
+    @staticmethod
+    def ascii_stream():
+        raw = io.BytesIO()
+        return raw, io.TextIOWrapper(raw, encoding="ascii")
+
+    def test_what_the_encoding_cannot_show_is_replaced(self):
+        raw, stream = self.ascii_stream()
+        cli._replace_unencodable(stream)
+        stream.write("✓ done · 3k …")
+        stream.flush()
+        self.assertEqual(raw.getvalue(), b"? done ? 3k ?")
+
+    def test_a_stream_without_reconfigure_is_left_alone(self):
+        stream = io.StringIO()
+        cli._replace_unencodable(stream)
+        stream.write("✓ done")
+        self.assertEqual(stream.getvalue(), "✓ done")
+
+    def test_every_command_replaces_what_its_streams_cannot_show(self):
+        (out_raw, out), (err_raw, err) = self.ascii_stream(), self.ascii_stream()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            self.assertEqual(main(["--help"]), 0)
+            self.assertEqual(main(["log", "j…"]), 2)
+            out.flush()
+            err.flush()
+        self.assertIn(b"stop a run (r?) or cancel a job (j?)", out_raw.getvalue())
+        self.assertEqual(err_raw.getvalue(), b"trio: no such job j?\n")
+
 
 class UsageCommandTests(CliTestCase):
     ZONE = "XXX-5"   # POSIX for UTC+5: local days differ from UTC days for part of every day
@@ -919,6 +972,25 @@ class HelpNamesTheChoicesTests(CliTestCase):
         text = self.run_help()
         self.assertIn("team mode: lead, council, relay, pair, duo (default lead)", text)
         self.assertIn("spend level: low, medium, high, max, xhigh (default low)", text)
+
+    def test_a_mode_name_with_a_percent_sign(self):
+        self.write_config('[modes."50%"]\nflow = "pair"\n')
+        out = self.trio("run", "--help")
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        self.assertIn("team mode: lead, council, relay, pair, 50% (default lead)",
+                      " ".join(out.stdout.split()))
+
+    def test_a_config_nested_too_deeply(self):
+        self.config_file.write_text("a = " + "[" * 2000 + "]" * 2000 + "\n")
+        self.assertEqual(self.fails("status"),
+                         f"trio: {self.config_file}: not valid TOML (nested too deeply)\n")
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                              "params": {"protocolVersion": "2025-03-26"}})
+        out = self.trio("mcp", stdin=request + "\n")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stderr, f"trio mcp: {self.config_file}: not valid TOML "
+                                     "(nested too deeply)\n")
+        self.assertEqual(json.loads(out.stdout.splitlines()[0])["id"], 1)
 
     def test_a_broken_config_still_prints_the_help(self):
         self.config_file.write_text("this is [not toml")

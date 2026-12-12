@@ -109,6 +109,14 @@ class ConfigTests(TrioTestCase):
     def test_broken_toml(self):
         self.assertBad("x = [")
 
+    def test_a_config_nested_too_deeply_is_a_parse_error(self):
+        for text in ("a = " + "[" * 2000 + "]" * 2000, "a = " + "{b = " * 2000 + "1" + "}" * 2000):
+            self.config_file.write_text(text + "\n")
+            with self.assertRaises(ConfigError) as cm:
+                load_config()
+            self.assertEqual(str(cm.exception),
+                             f"{self.config_file}: not valid TOML (nested too deeply)")
+
     def test_bad_tier(self):
         self.assertBad('[spend.low]\nworker = "lo"\n', "spend.low.worker")
 

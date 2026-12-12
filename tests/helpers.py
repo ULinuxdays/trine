@@ -19,6 +19,15 @@ def plant_decoys(folder):
     (folder / "triolib" / "__init__.py").write_text("raise ImportError('decoy triolib imported')\n")
 
 
+def damage_database(db):
+    """Fill every page of a closed sqlite file but the first with garbage: the file still
+    opens (its schema is on the first page), and reading any table then fails."""
+    raw = bytearray(db.read_bytes())
+    page = int.from_bytes(raw[16:18], "big")
+    raw[page:] = b"garbage!" * ((len(raw) - page) // 8)
+    db.write_bytes(bytes(raw))
+
+
 class TrioTestCase(unittest.TestCase):
     def setUp(self):
         self._saved_env = {k: os.environ.get(k) for k in _ENV_KEYS}

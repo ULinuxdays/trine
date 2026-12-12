@@ -4,6 +4,7 @@ import functools
 import os
 import re
 import signal
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -284,7 +285,9 @@ def _parser(help_names: bool = False) -> argparse.ArgumentParser:
             config = load_config()
         except (ConfigError, OSError):   # the help must still print, with the built-in names
             pass
-    modes, levels = ", ".join(config["modes"]), ", ".join(config["spend"])
+    # argparse %-formats help text: a `%` in a mode name must reach it doubled
+    modes, levels = (", ".join(names).replace("%", "%%")
+                     for names in (config["modes"], config["spend"]))
 
     run = sub.add_parser("run", help="run a team on a task until it is done")
     run.add_argument("--mode", default="lead", help=f"team mode: {modes} (default lead)")
@@ -327,7 +330,16 @@ def _parser(help_names: bool = False) -> argparse.ArgumentParser:
     return p
 
 
+def _replace_unencodable(stream) -> None:
+    """Show `?` for what the stream's encoding cannot encode, instead of raising."""
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="replace")
+
+
 def main(argv: "list[str] | None" = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        _replace_unencodable(stream)
     try:
         asked = sys.argv[1:] if argv is None else argv
         args = _parser(help_names=any(a in ("-h", "--help") for a in asked)).parse_args(argv)
@@ -350,6 +362,9 @@ def main(argv: "list[str] | None" = None) -> int:
     except (TrioError, ConfigError) as e:
         print(f"trio: {e}", file=sys.stderr)
         return EXIT_ERROR
+    except sqlite3.Error as e:   # a damaged database, or a lock held past the busy timeout
+        print(f"trio: the state database could not be used ({e})", file=sys.stderr)
+        return EXIT_STOPPED
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     except BrokenPipeError:   # e.g. `trio status | head -1`

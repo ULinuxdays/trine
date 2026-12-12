@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from helpers import TrioTestCase
+from helpers import TrioTestCase, damage_database
 from lookalike import LookAlikes
 from triolib import __version__
 from triolib.config import DEFAULTS, load_config
@@ -552,6 +552,22 @@ class ServeTests(McpTestCase):
         text = replies[0]["result"]["content"][0]["text"]
         self.assertTrue(text.startswith(f"cannot use the state folder {state}: "), text)
         self.assertEqual(replies[1]["result"]["serverInfo"]["name"], "trio")
+
+    def test_a_damaged_database_is_an_error_result_and_the_server_stays_up(self):
+        self.store.create_run(cwd=str(self.tmp), task="t")
+        self.store.close()
+        damage_database(self.home / "trio.db")
+        msgs = [{"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "status", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            replies = self.serve("".join(json.dumps(m) + "\n" for m in msgs))
+        self.assertTrue(replies[0]["result"]["isError"])
+        self.assertEqual(replies[0]["result"]["content"][0]["text"],
+                         "the state database could not be used (database disk image is malformed)")
+        self.assertEqual({t["name"] for t in replies[1]["result"]["tools"]}, NAMES)
+        self.assertEqual(err.getvalue(), "")
 
     def test_worker_with_an_unusable_state_folder_stays_up_and_refuses(self):
         state = self.tmp / "state-file"

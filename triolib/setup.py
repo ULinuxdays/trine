@@ -116,10 +116,16 @@ def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
         return _remove(repo, home, out)
     ok = True
     path = config_path()
-    if path.is_symlink() and not path.exists():
+    try:
+        dangling = path.is_symlink() and not path.exists()
+        present = path.exists()
+    except OSError as e:   # e.g. a folder on its path that may not be searched
+        out(f"✗ config: cannot read {path} ({_why(e)})")
+        return 1
+    if dangling:
         out(f"✗ config: {path} is a dangling link; fix or remove it")
         return 1
-    if path.exists():
+    if present:
         out(f"✓ config: kept {path}")
     else:
         try:
@@ -263,7 +269,11 @@ def _current_registration(listing: str) -> bool:
 
 def doctor(home: Path, out=print) -> int:
     path = config_path()
-    out(f"config: {path}" + ("" if path.exists() else " (not written yet; defaults in use)"))
+    try:
+        present = path.exists()
+    except OSError:   # there but cannot be looked at: loading it says why
+        present = True
+    out(f"config: {path}" + ("" if present else " (not written yet; defaults in use)"))
     config = _load(out)
     if config is None:
         return 1

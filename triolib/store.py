@@ -208,9 +208,11 @@ class Store:
 
 
 def _number(prefix, item_id) -> int:
-    """Row number behind an id like 'r3'; -1 (matches nothing) if malformed."""
+    """Row number behind an id like 'r3'; -1 (matches nothing) if malformed.
+
+    More than 18 digits names nothing: sqlite's integers stop short of 19."""
     text = str(item_id)
     digits = text[len(prefix):]
-    if text.startswith(prefix) and digits.isascii() and digits.isdigit():
+    if text.startswith(prefix) and digits.isascii() and digits.isdigit() and len(digits) <= 18:
         return int(digits)
     return -1
