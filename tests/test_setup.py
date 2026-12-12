@@ -458,6 +458,63 @@ class DoctorTests(SetupTestCase):
             argv = ["add", "--env", "TRIO_CALLER=antigravity", "trio", launcher, *rest]
         subprocess.run([t, "mcp", *argv], check=True, capture_output=True, timeout=10)
 
+    def doctor_after_setup(self, state):
+        """Doctor with every tool check passing and TRIO_HOME at `state`; checks that it
+        creates nothing outside the fake tools' log."""
+        self.assertEqual(self.setup(), 0, self.lines)
+        os.environ.update(FAKE_MCP_LIST="1", TRIO_HOME=str(state))
+        before = sorted(self.tmp.rglob("*"))
+        code = self.doctor()
+        self.assertEqual(sorted(self.tmp.rglob("*")), before)
+        return code
+
+    def locked(self, path, mode=0o500):
+        if os.geteuid() == 0:
+            self.skipTest("root can write anywhere")
+        path.mkdir(parents=True)
+        path.chmod(mode)
+        self.addCleanup(path.chmod, 0o700)
+        return path
+
+    def assert_state_fails(self, state, line):
+        self.assertEqual(self.doctor_after_setup(state), 1, self.lines)
+        self.assertEqual(self.crosses(), [line])
+        self.assertFalse(any(x.startswith("state: ") for x in self.lines), self.lines)
+
+    def test_a_state_path_that_is_a_file(self):
+        state = self.tmp / "state-file"
+        state.write_text("not a folder")
+        self.assert_state_fails(state, f"✗ state: {state} is not a folder")
+
+    def test_a_state_folder_that_cannot_be_written_to(self):
+        state = self.locked(self.tmp / "state")
+        self.assert_state_fails(state, f"✗ state: {state} is not writable")
+
+    def test_a_state_folder_that_cannot_be_created(self):
+        parent = self.locked(self.tmp / "ro")
+        for state in (parent / "state", parent / "a" / "b" / "state"):
+            self.assert_state_fails(state, f"✗ state: {state} cannot be created "
+                                           f"({parent} is not writable)")
+            self.assertFalse(state.exists())
+
+    def test_a_state_folder_under_an_unsearchable_one(self):
+        parent = self.locked(self.tmp / "closed", 0)
+        state = parent / "state"
+        self.assert_state_fails(state, f"✗ state: {state} cannot be created "
+                                       f"({parent} is not writable)")
+
+    def test_a_usable_state_folder(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        self.assertEqual(self.doctor_after_setup(state), 0, self.lines)
+        self.assertIn(f"state: {state}", self.lines)
+
+    def test_a_missing_state_folder_under_a_writable_parent(self):
+        state = self.tmp / "new" / "state"
+        self.assertEqual(self.doctor_after_setup(state), 0, self.lines)
+        self.assertIn(f"state: {state}", self.lines)
+        self.assertFalse((self.tmp / "new").exists())
+
     def test_setup_registers_the_launcher_the_fakes_then_list(self):
         self.assertEqual(self.setup(), 0, self.lines)
         for tool in TOOL_ORDER:
@@ -470,7 +527,8 @@ class DoctorTests(SetupTestCase):
         launcher = str(REPO / "trio")
         for words in (("/usr/bin/python3", launcher, "mcp"),
                       ("/other/trio/trio", "mcp"),
-                      ("python3.11", launcher, "mcp")):
+                      ("python3.11", launcher, "mcp"),
+                      ("/mnt/backup" + launcher, "mcp")):   # another checkout ending in ours
             self.assertEqual(self.setup(), 0, self.lines)
             for tool in TOOL_ORDER:
                 self.register(tool, *words)

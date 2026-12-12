@@ -259,12 +259,28 @@ def _remove(repo: Path, home: Path, out) -> int:
 
 def _current_registration(listing: str) -> bool:
     """True when a line of `mcp list` runs this repo's launcher, not through an interpreter."""
-    launcher = re.compile(re.escape(str(REPO / "trio")) + r"(?![\w./-])")
+    launcher = re.compile(r"(?<![\w./-])" + re.escape(str(REPO / "trio")) + r"(?![\w./-])")
     for line in listing.splitlines():
         found = launcher.search(line)
         if found and not any("python" in word.lower() for word in line[:found.start()].split()):
             return True
     return False
+
+
+def _state_problem(state: Path) -> "str | None":
+    """Why the state folder could not be used, found without creating or writing anything."""
+    if os.path.lexists(state):
+        if not os.path.isdir(state):
+            return f"{state} is not a folder"
+        if not os.access(state, os.W_OK | os.X_OK):
+            return f"{state} is not writable"
+        return None
+    parent = state.parent
+    while not os.path.lexists(parent) and parent != parent.parent:
+        parent = parent.parent
+    if not (os.path.isdir(parent) and os.access(parent, os.W_OK | os.X_OK)):
+        return f"{state} cannot be created ({parent} is not writable)"
+    return None
 
 
 def doctor(home: Path, out=print) -> int:
@@ -277,9 +293,11 @@ def doctor(home: Path, out=print) -> int:
     config = _load(out)
     if config is None:
         return 1
-    out(f"state: {state_home()}")
+    state = state_home()
+    problem = _state_problem(state)
+    out(f"✗ state: {problem}" if problem else f"state: {state}")
 
-    ok = True
+    ok = problem is None
 
     def check(tool, name, passed, detail=""):
         nonlocal ok
