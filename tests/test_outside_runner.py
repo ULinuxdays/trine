@@ -47,27 +47,15 @@ _PROBE = textwrap.dedent("""\
     {body}
     """)
 
-# Starts a sleeper with the repository's LookAlikes and an orphaned one in its own
-# session (its parent has exited), both with the test folder on their command line;
-# notes their pids, this process's (the tests) and its parent's.
-_START_SLEEPERS = """\
-import subprocess, sys
-from lookalike import LookAlikes
-sleeper = LookAlikes(self).start([str(HERE)]).pid
-orphan = int(subprocess.check_output(
-    [sys.executable, "-c", "import subprocess, sys; print(subprocess.Popen("
-     "[sys.executable, '-c', 'import time; time.sleep(60)', sys.argv[1]], "
-     "start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)",
-     str(HERE)],
-    timeout=60))
-(HERE / "pids.tmp").write_text(f"{os.getpid()} {os.getppid()} {sleeper} {orphan}")
+# Notes this process's pid (the tests) and its parent's (the keeper), then waits to be
+# stopped.
+_NOTE_PIDS_AND_WAIT = """\
+(HERE / "pids.tmp").write_text(f"{os.getpid()} {os.getppid()}")
 (HERE / "pids.tmp").rename(HERE / "pids")
+time.sleep(600)
 """
-# The same, then waits to be stopped.
-_NOTE_PIDS_AND_WAIT = _START_SLEEPERS + "time.sleep(600)\n"
 
 _TIMEOUT = 120
-_SLEEP = "import time; time.sleep(60)"   # as in lookalike.py
 
 
 def _parent(pid: int) -> int:
@@ -109,31 +97,15 @@ class OutsideRunnerTest(TrioTestCase):
                            *unittest_args, "test_probe"], **start)
 
     def _stop(self, proc):
-        try:
+        # Signal the group only while its leader, our own child, is not yet reaped:
+        # until then its pid, the group id, cannot be taken by anyone else.
+        if proc.returncode is None:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        self.kill_sleepers()
         try:
             proc.communicate(timeout=60)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate(timeout=60)
-
-    def kill_sleepers(self):
-        """Kill the sleepers the probes start, some outside the process group (in a
-        session of their own): known by their exact command line, which holds this
-        test's own folder."""
-        sleeper = b"\0".join(arg.encode() for arg in [
-            sys.executable, "-c", _SLEEP, str(self.tmp.resolve())]) + b"\0"
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                if Path(f"/proc/{name}/cmdline").read_bytes() == sleeper:
-                    os.kill(int(name), signal.SIGKILL)
-            except OSError:
-                pass
 
     def wait_for(self, name: str) -> str:
         path = self.tmp / name
@@ -174,6 +146,40 @@ class OutsideRunnerTest(TrioTestCase):
         self.assertEqual(rc, str(-signal.SIGKILL), err)
         self.assertNotIn("Traceback", err)
 
+    def test_a_signal_blocked_before_import_still_ends_the_original_the_same_way(self):
+        # The restarted tests inherit the blocked signal, unblock it and end by it.
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name):
+                proc = self.start([sys.executable, "-W", "error", "-c", textwrap.dedent(f"""\
+                    import os, signal
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {{{int(signum)}}})
+                    import helpers
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {{{int(signum)}}})
+                    os.kill(os.getpid(), {int(signum)})
+                    """)])
+                out, err = proc.communicate(timeout=_TIMEOUT)
+                self.assertEqual(out.split(), [str(-signum)], err)
+
+    def test_a_sigchld_handler_set_before_import_does_not_take_the_tests_status(self):
+        # A handler that reaps every child, inherited by the helper's processes,
+        # must not reap the tests (or the middle) before the helper does.
+        proc = self.start([sys.executable, "-W", "error", "-c", textwrap.dedent("""\
+            import os, signal
+            def reap(*args):
+                try:
+                    while os.waitpid(-1, os.WNOHANG)[0]:
+                        pass
+                except ChildProcessError:
+                    pass
+            signal.signal(signal.SIGCHLD, reap)
+            import helpers
+            print("ran")
+            raise SystemExit(3)
+            """)])
+        out, err = proc.communicate(timeout=_TIMEOUT)
+        self.assertEqual(out.split(), ["ran", "3"], err)
+        self.assertNotIn("Traceback", err)
+
     def test_ctrl_c_to_the_group_reaches_the_tests_once(self):
         # The tests count the SIGINTs they get: they wait for the first, then give a
         # second one time to arrive.
@@ -196,190 +202,65 @@ class OutsideRunnerTest(TrioTestCase):
         self.assertNotIn("exit status", err)
         self.assertNotIn("Warning", err)
 
-    def test_sigint_to_the_original_process_alone_interrupts_the_tests(self):
-        proc = self.start_probe("""\
-            (HERE / "started").write_text("1")
-            time.sleep(600)
-            """)
-        self.wait_for("started")
-        os.kill(int(self.wait_for("original.pid")), signal.SIGINT)
-        out, err = proc.communicate(timeout=_TIMEOUT)
-        self.assertEqual(out.strip().splitlines()[-1], str(-signal.SIGINT), err)
-        self.assertIn("KeyboardInterrupt", err)
-
-    def start_sleepers(self):
-        """The probe's pids: tests, keeper, sleeper, orphan, then the guardian; checked
-        to be what they should before any of them is signalled."""
+    def start_and_note_pids(self):
+        """The probe's tests and keeper pids, checked to be what they should be before
+        either is signalled."""
         proc = self.start_probe(_NOTE_PIDS_AND_WAIT)
-        pids = list(map(int, self.wait_for("pids").split()))
-        tests, keeper = pids[:2]
-        guardian = _parent(keeper)
+        tests, keeper = map(int, self.wait_for("pids").split())
         original = int(self.wait_for("original.pid"))
-        # The keeper and the guardian are forked copies of the original, not the fake
-        # runner, this test or anything above it (as when the tests run in place).
         self.assertEqual(_parent(original), proc.pid)
-        for pid in (keeper, guardian):
-            self.assertNotIn(pid, (proc.pid, original, os.getpid(), os.getppid()))
-            self.assertEqual(_cmdline(pid), _cmdline(original))
-        self.assertNotEqual(_parent(guardian), original)
-        return proc, pids + [guardian]
+        # The keeper is a forked copy of the original, not the fake runner, this test or
+        # anything above it, and nothing of the helper's is left between it and the
+        # process it was re-parented to.
+        self.assertNotIn(keeper, (proc.pid, original, os.getpid(), os.getppid()))
+        self.assertEqual(_cmdline(keeper), _cmdline(original))
+        self.assertNotEqual(_cmdline(_parent(keeper)), _cmdline(original))
+        return proc, [tests, keeper]
 
     def test_killing_the_original_process_stops_the_restarted_tests(self):
-        proc, pids = self.start_sleepers()
+        proc, pids = self.start_and_note_pids()
         os.kill(int(self.wait_for("original.pid")), signal.SIGKILL)
         out, err = proc.communicate(timeout=_TIMEOUT)
         self.assertEqual(out.strip().splitlines()[-1], str(-signal.SIGKILL), err)
         self.assert_gone(*pids)
 
-    def test_killing_either_supervisor_stops_everything_below(self):
-        for which, name in [(1, "keeper"), (4, "guardian")]:
-            with self.subTest(name):
-                proc, pids = self.start_sleepers()
-                os.kill(pids[which], signal.SIGKILL)
-                self.assert_gone(*pids)
-                out, err = proc.communicate(timeout=_TIMEOUT)
-                self.assertEqual(out.strip().splitlines()[-1], "1", err)
-                self.assertIn("sent no exit status", err)
-                (self.tmp / "pids").unlink()
-                (self.tmp / "original.pid").unlink()
+    def test_killing_the_keeper_stops_the_restarted_tests(self):
+        proc, pids = self.start_and_note_pids()
+        os.kill(pids[1], signal.SIGKILL)
+        self.assert_gone(*pids)
+        out, err = proc.communicate(timeout=_TIMEOUT)
+        self.assertEqual(out.strip().splitlines()[-1], "1", err)
+        self.assertIn("sent no exit status", err)
 
-    def test_sigterm_to_the_whole_group_stops_everything_below(self):
-        proc, pids = self.start_sleepers()
+    def test_sigterm_to_the_whole_group_stops_the_restarted_tests(self):
+        proc, pids = self.start_and_note_pids()
         os.killpg(proc.pid, signal.SIGTERM)   # how triolib.runner stops a tool
         proc.communicate(timeout=_TIMEOUT)
         self.assert_gone(*pids)
 
-    def test_an_odd_process_name_elsewhere_does_not_matter(self):
-        # Linux cuts a name at 15 bytes, here in the middle of a UTF-8 character.
-        odd = subprocess.Popen(
-            [sys.executable, "-c", "import ctypes, time; "
-             "ctypes.CDLL(None).prctl(15, 'abcdefghijklmné'.encode()); time.sleep(60)",
-             str(self.tmp)], stdin=subprocess.DEVNULL)
-        self.addCleanup(odd.wait, 60)
-        self.addCleanup(odd.kill)
-        deadline = time.monotonic() + 60
-        while (Path(f"/proc/{odd.pid}/comm").read_bytes() != b"abcdefghijklmn\xc3\n"
-               and time.monotonic() < deadline):
-            time.sleep(0.01)
-        rc, err = self.run_probe(_START_SLEEPERS)
-        self.assertEqual(rc, "0", err)
-        self.assertNotIn("Traceback", err)
-
-    def test_processes_the_tests_leave_behind_are_stopped(self):
-        proc = self.start_probe(_START_SLEEPERS + "del self._cleanups[:]\n")
-        out, err = proc.communicate(timeout=_TIMEOUT)
-        self.assertEqual(out.strip().splitlines()[-1], "0", err)
-        self.assert_gone(*map(int, self.wait_for("pids").split()[2:]))
-
-    def test_group_ctrl_c_while_the_original_process_is_stopped_reaches_the_tests_once(self):
-        proc = self.start_probe("""\
-            hits = []
-            signal.signal(signal.SIGINT, lambda *args: hits.append(1))
-            (HERE / "started").write_text("1")
-            deadline = time.monotonic() + 60
-            while not hits and time.monotonic() < deadline:
-                time.sleep(0.01)
-            time.sleep(4)
-            (HERE / "hits").write_text(str(len(hits)))
-            """)
-        self.wait_for("started")
-        original = int(self.wait_for("original.pid"))
-        os.kill(original, signal.SIGSTOP)
-        try:
-            os.killpg(proc.pid, signal.SIGINT)
-            time.sleep(2.5)
-        finally:
-            os.kill(original, signal.SIGCONT)
-        out, err = proc.communicate(timeout=_TIMEOUT)
-        self.assertEqual(self.wait_for("hits"), "1", err)
-        self.assertEqual(out.strip().splitlines()[-1], "0", err)
-
-    def test_lone_sigint_after_group_ones_while_the_original_was_stopped_still_counts(self):
-        proc = self.start_probe("""\
-            hits = []
-            signal.signal(signal.SIGINT, lambda *args: hits.append(1))
-            (HERE / "started").write_text("1")
-            deadline = time.monotonic() + 60
-            while len(hits) < 3 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            time.sleep(1)
-            (HERE / "hits").write_text(str(len(hits)))
-            """)
-        self.wait_for("started")
-        original = int(self.wait_for("original.pid"))
-        os.kill(original, signal.SIGSTOP)
-        try:
-            for _ in range(2):
-                os.killpg(proc.pid, signal.SIGINT)
-                time.sleep(0.3)
-        finally:
-            os.kill(original, signal.SIGCONT)
-        time.sleep(0.5)
-        os.kill(original, signal.SIGINT)
-        out, err = proc.communicate(timeout=_TIMEOUT)
-        self.assertEqual(self.wait_for("hits"), "3", err)
-        self.assertEqual(out.strip().splitlines()[-1], "0", err)
-
-    def start_with_fork_hook(self, when: str):
-        """A program that, in the keeper, sends the whole group one SIGINT `when` it
-        forks the restarted tests (held 1 s after the fork), counts the SIGINTs it
-        gets, and prints the count."""
-        return self.start([sys.executable, "-W", "error", "-c", textwrap.dedent(f"""\
-            import os, signal, sys, time, traceback
-            hits = []
-            signal.signal(signal.SIGINT, lambda *args: hits.append(1))
-            def hook():
-                if any(frame.name == "_start_tests" for frame in traceback.extract_stack()):
-                    time.sleep(1)
-                    os.killpg(0, signal.SIGINT)
-            os.register_at_fork({when}=hook)
-            import helpers
-            deadline = time.monotonic() + 30
-            while not hits and time.monotonic() < deadline:
-                time.sleep(0.01)
-            time.sleep(1)
-            print(len(hits))
-            """)])
-
-    def test_group_ctrl_c_while_the_tests_start_interrupts_them_once(self):
-        # The keeper is held just after the fork: the restarted tests are not let run
-        # until it knows the group got a SIGINT, so it stops them before they start.
-        out, err = self.start_with_fork_hook("after_in_parent").communicate(timeout=_TIMEOUT)
-        self.assertEqual(out.split(), [str(-signal.SIGINT)], err)
-
-    def test_group_ctrl_c_before_the_tests_are_started_again_interrupts_them(self):
-        # Just before the fork: the restarted tests do not get it themselves.
-        out, err = self.start_with_fork_hook("before").communicate(timeout=_TIMEOUT)
-        self.assertEqual(out.split(), [str(-signal.SIGINT)], err)
-
-    def test_sigint_reaches_tests_that_have_not_imported_helpers_yet(self):
+    def test_ctrl_c_reaches_tests_that_have_not_imported_helpers_yet(self):
         # The program reads a line before importing helpers; started again, it waits
-        # for a line that never comes (stdin was read). A SIGINT must still reach it.
+        # for a line that never comes (stdin was read). A Ctrl-C must still reach it.
         program = textwrap.dedent("""\
             import os, sys
             open(f"reading.{os.getpid()}", "w").close()
             sys.stdin.readline()
             import helpers
             """)
-        for name, send in [("to the original", lambda proc, original: os.kill(original, signal.SIGINT)),
-                           ("to the group", lambda proc, original: os.killpg(proc.pid, signal.SIGINT))]:
-            with self.subTest(name):
-                for old in [*self.tmp.glob("reading.*"), *self.tmp.glob("original.pid")]:
-                    old.unlink()
-                proc = self.start([sys.executable, "-W", "error", "-c", program],
-                                  stdin=subprocess.PIPE)
-                proc.stdin.write("a line\n")
-                proc.stdin.flush()
-                deadline = time.monotonic() + _TIMEOUT
-                while (len(list(self.tmp.glob("reading.*"))) < 2
-                       and time.monotonic() < deadline):
-                    time.sleep(0.01)
-                time.sleep(0.5)   # the restarted program is now in readline
-                send(proc, int(self.wait_for("original.pid")))
-                proc.wait(timeout=30)   # stdin stays open: no end of file to read
-                out, err = proc.communicate(timeout=30)
-                self.assertEqual(out.split(), [str(-signal.SIGINT)], err)
-                self.assertIn("KeyboardInterrupt", err)
+        proc = self.start([sys.executable, "-W", "error", "-c", program], stdin=subprocess.PIPE)
+        proc.stdin.write("a line\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + _TIMEOUT
+        while len(list(self.tmp.glob("reading.*"))) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # The restarted program has started (Python's SIGINT handler is in place),
+        # wherever it is now.
+        self.assertEqual(len(list(self.tmp.glob("reading.*"))), 2)
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.wait(timeout=30)   # stdin stays open: no end of file to read
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(out.split(), [str(-signal.SIGINT)], err)
+        self.assertEqual(err.count("KeyboardInterrupt"), 1, err)
 
     def test_still_under_a_runner_after_restarting_the_tests_run_in_place(self):
         proc = self.start_probe("""\
@@ -493,7 +374,6 @@ class OutsideRunnerTest(TrioTestCase):
                 self.assertTrue(err.endswith("trio tests: running under a trio runner\n"),
                                 err)
 
-
     def test_no_parent_death_signal_means_the_tests_run_in_place(self):
         start = textwrap.dedent("""\
             import os
@@ -506,7 +386,7 @@ class OutsideRunnerTest(TrioTestCase):
         for name, breakage, shown in [
                 ("no ctypes", "outside_runner._prctl = lambda: None\n", ""),
                 ("prctl fails", "outside_runner._prctl = lambda: lambda *args: -1\n",
-                 "prctl(36, 1) failed")]:
+                 "prctl(1, 9) failed")]:
             with self.subTest(name):
                 proc = self.start([sys.executable, "-W", "error", "-c",
                                    start + breakage + finish], runner=False)
@@ -522,6 +402,9 @@ class FailedStartTest(TrioTestCase):
 
     def leave(self, pipe_fails_at=None, fork_fails=False):
         before = signal.getsignal(signal.SIGINT)
+        reap = lambda *args: None   # a handler of the program's own, set before import
+        before_chld = signal.signal(signal.SIGCHLD, reap)
+        self.addCleanup(signal.signal, signal.SIGCHLD, before_chld)
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, mask)
         self.addCleanup(signal.signal, signal.SIGINT, before)
@@ -551,6 +434,7 @@ class FailedStartTest(TrioTestCase):
             outside_runner.leave_runner()
         self.assertEqual(err.getvalue(), "trio tests: running under a trio runner\n")
         self.assertIs(signal.getsignal(signal.SIGINT), before)
+        self.assertIs(signal.getsignal(signal.SIGCHLD), reap)
         self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), mask)
         for fd in opened:
             with self.assertRaises(OSError, msg=f"descriptor {fd} left open"):

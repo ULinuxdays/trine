@@ -5,39 +5,27 @@ worker and refuses `trio run`, `trio cap`, `trio stop`, `trio setup` and the MCP
 exactly what the tests exercise. The product check must stay as it is, so when the
 tests are started under a runner they start themselves again outside it:
 
-    original (this process) -- fork --> middle -- fork --> guardian; middle exits at once
-                                                               |
-    the guardian is re-parented away from the runner     fork  v
-                                                            keeper -- fork, exec --> tests
+    original (this process) -- fork --> middle -- fork --> keeper; middle exits at once
+                                                             |
+    the keeper is re-parented away from the runner           | fork, exec
+                                                             v
+                                                           tests
 
 The keeper runs the same command as its child, the tests, and sends their exit status
 back through a pipe; the original exits with it and never runs a test itself. Process
-group, session, stdin, stdout, stderr and other inheritable descriptors, working
-folder, interpreter and its options all stay the same, so whatever started the tests
-can still stop everything.
+group, session, stdin, stdout, stderr, working folder, interpreter and its options all
+stay the same, so whatever started the tests can still stop everything:
+- if the original dies, its end of the lifeline pipe closes and the keeper kills the
+  tests, its own child, and exits;
+- if the keeper dies, the kernel kills the tests (PR_SET_PDEATHSIG, Linux only), and
+  the original reports that no exit status came;
+- a signal to the whole group (SIGTERM from a trio runner) reaches all three.
 
-Nothing is left behind (Linux only: it needs prctl). The guardian and the keeper are
-both child subreapers, so whatever the tests start stays below them, even once its own
-parent has exited or it has a session of its own:
-- if the original dies (the lifeline pipe ends), the keeper kills everything below it;
-- if the keeper dies, the kernel kills the tests (PR_SET_PDEATHSIG) and the guardian,
-  which inherits everything else, kills it;
-- if the guardian dies, the keeper kills everything below it;
-- on SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 or SIGALRM (to them alone or to the
-  whole group, as a trio runner stops a tool) both kill everything below them first;
-- when the tests end, the keeper kills whatever they left running.
-
-SIGINT. Standard signals carry no mark of having been sent to a whole group, and
-several of them coalesce into one while blocked, so the keeper copies the original's
-view. The original and the keeper hold SIGINT blocked. The original reads each one it
-gets with sigtimedwait and tells the keeper. The keeper leaves its own pending: if one
-is pending when the original's notice arrives, the whole group got it, the tests too,
-and the keeper takes it; if none is pending (or arrives within 0.2 s), it was sent to
-the original alone and the keeper sends it to the tests. The forked tests hold SIGINT
-blocked until the keeper, right after the fork, has taken any SIGINT pending on it: if
-there was one, or one is pending on the tests, they end by it before running anything.
-Then they unblock SIGINT and exec. So one that reached the group before the tests
-existed is not lost, and one that reached them while they started is not doubled.
+SIGINT: the original and the keeper ignore it, and the tests start with the handling
+the original started with. SIGCHLD is at its default in the original and the keeper,
+so no handler set before the import can reap the helper's children; the tests start
+with SIGCHLD ignored if the original started so. A Ctrl-C, which goes to the whole process group, so
+interrupts the tests once, and the original exits as they did.
 
 The restarted tests are told by an environment variable holding the keeper's pid; it is
 removed on import, and a process whose parent is not that keeper ignores it.
@@ -45,21 +33,22 @@ removed on import, and a process whose parent is not that keeper ignores it.
 The tests run here as before, with one line on stderr, when they cannot be restarted:
 the program came from stdin or is an interactive session (there is nothing to run
 again), a pipe or fork fails, prctl is missing or fails, the keeper fails to start the
-tests (the traceback goes to stderr), or the guardian still has a runner above it
-(tried once only).
+tests (the traceback goes to stderr), or the keeper still has a runner above it (tried
+once only).
 
-Known limits, none of which affects `python3 -m unittest`:
+Known limits, none of which affects a Ctrl-C or SIGTERM to `python3 -m unittest`:
+- a SIGINT sent to the original process alone (not to its group) is not passed on to
+  the tests; a SIGTERM or SIGKILL to it still stops everything, through the lifeline;
+- a Ctrl-C that arrives before the restarted tests have started is lost;
+- processes the tests leave behind, or start in a session of their own, are not
+  stopped here, as when the suite runs outside a runner;
+- SIGKILL to the whole group cannot be caught: it kills all three at once;
 - output the program wrote before importing `helpers` is written twice, input it read
-  before is not read again, and a relative script path breaks if the program changed
-  folder before importing it;
+  before is not read again, a relative script path breaks if the program changed
+  folder before importing it, and descriptors beyond stdin, stdout and stderr are not
+  passed on to the tests;
 - pytest is not supported: `helpers` is imported while pytest captures output, and
-  what the restarted run writes there is probably lost;
-- SIGINTs are counted as the original and the keeper each see them, coalesced: a
-  SIGINT sent to the keeper alone hides the next one sent to the original alone, and
-  if the keeper is stopped while two group SIGINTs arrive the tests get one extra;
-- SIGKILL cannot be caught: SIGKILL to the whole group kills the guardian and the
-  keeper with everything in it, and a process the tests started in a session of its
-  own then lives on, as it did before the tests restarted themselves.
+  what the restarted run writes there is probably lost.
 """
 import os
 import select
@@ -73,21 +62,12 @@ import traceback
 _MARK = "TRIO_TESTS_RESTARTED_OUTSIDE_RUNNER"
 _REPARENT_SECONDS = 5.0
 _POLL_SECONDS = 0.1
-_GROUP_WAIT_SECONDS = 0.2    # how long to wait for a group SIGINT to show up here
-_KILL_SECONDS = 10.0
 _PR_SET_PDEATHSIG = 1
-_PR_SET_CHILD_SUBREAPER = 36
-_SIGINT = {signal.SIGINT}
-# Signals whose default action ends the guardian and the keeper and which they can catch.
-_ENDING = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2,
-           signal.SIGALRM)
 
-# Lines from the keeper to the original (status pipe): "inplace" (run the tests where
-# they are) or "status <exit status>". From the original to the keeper (lifeline):
-# "sigint", one per SIGINT the original got.
+# What the keeper sends the original on the status pipe: "inplace" (run the tests
+# where they are) or "status <exit status>".
 _IN_PLACE = b"inplace"
 _STATUS = b"status"
-_SIGINT_LINE = b"sigint"
 
 
 def _runner_ancestors():
@@ -158,112 +138,29 @@ def _arm(prctl, option, value):
                              f"{os.strerror(error) if error else 'unknown error'}")
 
 
-def _below(root):
-    """Pids of the live processes below `root`. Read as bytes: a process name is cut
-    at 15 bytes, which may leave half a UTF-8 character."""
-    children, state = {}, {}
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        try:
-            with open(f"/proc/{name}/stat", "rb") as f:
-                fields = f.read().rsplit(b")", 1)[1].split()
-            children.setdefault(int(fields[1]), []).append(int(name))
-            state[int(name)] = fields[0]
-        except (OSError, IndexError, ValueError):
-            continue
-    found, todo = [], [root]
-    while todo:
-        for pid in children.get(todo.pop(), []):
-            found.append(pid)
-            todo.append(pid)
-    return [pid for pid in found if state[pid] != b"Z"]
-
-
-def _reap(tests=None):
-    """Reap the children that have ended; the exit status of `tests` if among them."""
-    status = None
-    while True:
-        try:
-            pid, wait_status = os.waitpid(-1, os.WNOHANG)
-        except ChildProcessError:
-            return status
-        if pid == 0:
-            return status
-        if pid == tests:
-            status = os.waitstatus_to_exitcode(wait_status)
-
-
-def _end_by(signum, frame):
-    """In the guardian or the keeper: kill everything below, then end by `signum`."""
-    _kill_below()
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
-    os._exit(128 + signum)
-
-
-def _kill_below():
-    """In a subreaper: kill everything below it until nothing is left, and reap.
-    Whatever a killed process leaves comes to this one, so the next pass finds it."""
-    me = os.getpid()
-    deadline = time.monotonic() + _KILL_SECONDS
-    while time.monotonic() < deadline:
-        below = _below(me)
-        for pid in below:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        _reap()
-        if not below:
-            return
-        time.sleep(0.01)
-
-
-def _take_sigint(timeout=0.0):
-    """Take the SIGINT pending here (held blocked), waiting up to `timeout` seconds."""
-    return signal.sigtimedwait(_SIGINT, timeout) is not None
-
-
 def _send(fd, *words):
     os.write(fd, b" ".join(w if isinstance(w, bytes) else str(w).encode()
                            for w in words) + b"\n")
 
 
-def _lines(fd, pending):
-    """Complete lines read from `fd`, the rest, and whether it has ended."""
-    data = os.read(fd, 4096)
-    *lines, rest = (pending + data).split(b"\n")
-    return lines, rest, not data
-
-
 # --- The keeper ----------------------------------------------------------------------
 
-def _start_tests(sigint, mask, prctl):
-    """Fork and exec this test command again; return its pid and whether a SIGINT was
-    pending here at the fork (the tests have then ended by it), or None if it could
-    not be started."""
+def _start_tests(sigint, sigchld, prctl):
+    """Fork and exec this test command again; its pid, or None if it failed to start."""
     keeper = os.getpid()
-    started_with = signal.SIG_IGN if sigint == signal.SIG_IGN else signal.SIG_DFL
     env = dict(os.environ, **{_MARK: str(keeper)})
-    answer_r, answer_w = os.pipe()
     failed_r, failed_w = os.pipe()   # closed by exec: anything read means it failed
     tests = os.fork()
     if tests == 0:
         try:
-            for signum in _ENDING:
-                signal.signal(signum, signal.SIG_DFL)
-            signal.set_wakeup_fd(-1)
-            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-            # Back to the SIGINT handling the original started with (Python then
-            # installs its KeyboardInterrupt handler); still blocked.
-            signal.signal(signal.SIGINT, started_with)
+            # The SIGINT handling the original started with (Python then installs its
+            # KeyboardInterrupt handler).
+            for signum, handling in [(signal.SIGINT, sigint), (signal.SIGCHLD, sigchld)]:
+                signal.signal(signum, signal.SIG_IGN if handling == signal.SIG_IGN
+                              else signal.SIG_DFL)
             _arm(prctl, _PR_SET_PDEATHSIG, signal.SIGKILL)   # die with the keeper
             if os.getppid() != keeper:   # it died before prctl took effect
                 os._exit(1)
-            if os.read(answer_r, 1) == b"1" and signal.SIGINT not in signal.sigpending():
-                os.kill(os.getpid(), signal.SIGINT)   # the group got one before the fork
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)   # a pending SIGINT ends it
             os.execve(sys.executable, sys.orig_argv, env)
         except BaseException:
             traceback.print_exc()
@@ -271,73 +168,55 @@ def _start_tests(sigint, mask, prctl):
             os.write(failed_w, b"x")
         finally:
             os._exit(127)
-    os.close(answer_r)
     os.close(failed_w)
-    pending = _take_sigint()
-    os.write(answer_w, b"1" if pending else b"0")
-    os.close(answer_w)
     failed = os.read(failed_r, 1)
     os.close(failed_r)
     if failed:
         os.waitpid(tests, 0)
-        return None, False
-    return tests, pending
+        return None
+    return tests
 
 
-def _pass_sigint_on(tests, credit):
-    """The original got a SIGINT. If one is waiting here (or in `credit`, taken at
-    the fork) the whole group got it, the tests too; otherwise send it on. Return the
-    credit left."""
-    if credit:
-        return False
-    if _take_sigint() or _take_sigint(_GROUP_WAIT_SECONDS):
-        return False
-    try:
-        os.kill(tests, signal.SIGINT)
-    except ProcessLookupError:
-        pass
-    return False
-
-
-def _watch(tests, credit, guardian, lifeline_r, wake_r):
-    """Wait for the tests, passing SIGINTs on. Return their exit status, or None if
-    the original or the guardian died."""
-    pending = b""
+def _watch(tests, lifeline_r):
+    """Wait for the tests; their exit status, or None if the original or the process
+    this one was re-parented to has gone (the tests are then killed and reaped)."""
+    parent = os.getppid()
     while True:
-        status = _reap(tests)
-        if status is not None:
-            break
-        if os.getppid() != guardian:
-            _kill_below()
+        try:
+            pid, wait_status = os.waitpid(tests, os.WNOHANG)
+        except ChildProcessError:   # reaped elsewhere: its pid is no longer ours
+            traceback.print_exc()
             return None
-        readable, _, _ = select.select([wake_r, lifeline_r], [], [], _POLL_SECONDS)
-        if wake_r in readable:
-            os.read(wake_r, 4096)
-        if lifeline_r in readable:
-            lines, pending, ended = _lines(lifeline_r, pending)
-            if ended:   # the original is gone: nobody is waiting for these tests
-                _kill_below()
-                return None
-            for _ in range(lines.count(_SIGINT_LINE)):
-                credit = _pass_sigint_on(tests, credit)
-    _kill_below()   # whatever the tests left running
-    return status
+        if pid == tests:
+            return os.waitstatus_to_exitcode(wait_status)
+        readable, _, _ = select.select([lifeline_r], [], [], _POLL_SECONDS)
+        # The original never writes: readable means its end has closed.
+        if readable or os.getppid() != parent:
+            # Not reaped yet, so its pid cannot have been taken by another process.
+            os.kill(tests, signal.SIGKILL)
+            os.waitpid(tests, 0)
+            return None
 
 
-def _keep(guardian, status_w, lifeline_r, sigint, mask, prctl):
+def _keep(middle, status_w, lifeline_r, sigint, sigchld):
     """The keeper: run the tests as a child, report their exit status. Never returns."""
     code, tests = 1, None
     try:
-        _arm(prctl, _PR_SET_CHILD_SUBREAPER, 1)
-        wake_r, wake_w = os.pipe()
-        os.set_blocking(wake_w, False)
-        signal.signal(signal.SIGCHLD, lambda *args: None)   # wakes select: reap at once
-        signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
-        tests, credit = _start_tests(sigint, mask, prctl)
+        deadline = time.monotonic() + _REPARENT_SECONDS
+        while os.getppid() == middle and time.monotonic() < deadline:
+            time.sleep(0.001)
+        prctl = _prctl()
+        if os.getppid() == middle or _runner_ancestors() or prctl is None:
+            _send(status_w, _IN_PLACE)
+            os._exit(0)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)   # only _watch reaps the tests
+        tests = _start_tests(sigint, sigchld, prctl)
         if tests is None:
             _send(status_w, _IN_PLACE)
         else:
-            status = _watch(tests, credit, guardian, lifeline_r, wake_r)
+            status = _watch(tests, lifeline_r)
+            tests = None
             if status is not None:
                 _send(status_w, _STATUS, status)
         code = 0
@@ -347,50 +226,8 @@ def _keep(guardian, status_w, lifeline_r, sigint, mask, prctl):
             if tests is None:
                 _send(status_w, _IN_PLACE)
             else:
-                _kill_below()
-        except BaseException:
-            traceback.print_exc()
-    finally:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(code)
-
-
-# --- The guardian --------------------------------------------------------------------
-
-def _guard(middle, status_w, lifeline_r, sigint, mask):
-    """The re-parented process: start the keeper and, once it has ended, kill whatever
-    it left. Never returns. SIGINT stays blocked here (from the original)."""
-    code, keeper = 1, None
-    try:
-        for signum in _ENDING:
-            signal.signal(signum, _end_by)
-        deadline = time.monotonic() + _REPARENT_SECONDS
-        while os.getppid() == middle and time.monotonic() < deadline:
-            time.sleep(0.001)
-        prctl = _prctl()
-        if os.getppid() == middle or _runner_ancestors() or prctl is None:
-            _send(status_w, _IN_PLACE)
-            os._exit(0)
-        _arm(prctl, _PR_SET_CHILD_SUBREAPER, 1)
-        _arm(prctl, _PR_SET_PDEATHSIG, signal.SIGKILL)   # tried here first, then undone
-        _arm(prctl, _PR_SET_PDEATHSIG, 0)
-        guardian = os.getpid()
-        keeper = os.fork()
-        if keeper == 0:
-            _keep(guardian, status_w, lifeline_r, sigint, mask, prctl)
-        os.close(status_w)
-        os.close(lifeline_r)
-        os.waitpid(keeper, 0)
-        _kill_below()
-        code = 0
-    except BaseException:
-        traceback.print_exc()
-        try:
-            if keeper is None:
-                _send(status_w, _IN_PLACE)
-            else:
-                _kill_below()
+                os.kill(tests, signal.SIGKILL)
+                os.waitpid(tests, 0)
         except BaseException:
             traceback.print_exc()
     finally:
@@ -406,35 +243,26 @@ def _exit_like(code):
     sys.stderr.flush()
     if code < 0:
         if -code != signal.SIGKILL:   # SIGKILL cannot be caught, nor its handler reset
-            signal.signal(-code, signal.SIG_DFL)
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {-code})
+            signal.signal(-code, signal.SIG_DFL)   # SIGINT is ignored here
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {-code})   # blocked before import
         os.kill(os.getpid(), -code)
         code = 128 - code
     os._exit(code)
 
 
-def _wait_for_status(status_r, lifeline_w):
-    """Pass each SIGINT on to the keeper until the status pipe ends. Return the exit
-    status, _IN_PLACE, or None if none came."""
-    status, pending = None, b""
-    while True:
-        while _take_sigint():
-            try:
-                _send(lifeline_w, _SIGINT_LINE)
-            except OSError:
-                pass
-        readable, _, _ = select.select([status_r], [], [], _POLL_SECONDS)
-        if not readable:
-            continue
-        lines, pending, ended = _lines(status_r, pending)
-        for line in lines:
-            word, _, rest = line.partition(b" ")
-            if word == _STATUS:
-                status = int(rest)
-            elif word == _IN_PLACE:
-                status = _IN_PLACE
-        if ended:
-            return status
+def _wait_for_status(status_r):
+    """Read the status pipe to its end: the exit status, _IN_PLACE, or None."""
+    data = b""
+    while chunk := os.read(status_r, 4096):
+        data += chunk
+    status = None
+    for line in data.splitlines():
+        word, _, rest = line.partition(b" ")
+        if word == _STATUS:
+            status = int(rest)
+        elif word == _IN_PLACE:
+            status = _IN_PLACE
+    return status
 
 
 def leave_runner():
@@ -452,12 +280,14 @@ def leave_runner():
         return
     sys.stdout.flush()
     sys.stderr.flush()
-    sigint = signal.getsignal(signal.SIGINT)
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGINT)
+    sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    sigchld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)   # only we reap the middle
     fds = []
 
     def stay(*left_open):
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        for signum, handling in [(signal.SIGINT, sigint), (signal.SIGCHLD, sigchld)]:
+            if handling is not None:   # None: set outside Python, cannot be put back
+                signal.signal(signum, handling)
         for fd in left_open:
             os.close(fd)
         _say_in_place()
@@ -476,7 +306,7 @@ def leave_runner():
             os.close(lifeline_w)
             middle = os.getpid()
             if os.fork() == 0:
-                _guard(middle, status_w, lifeline_r, sigint, mask)
+                _keep(middle, status_w, lifeline_r, sigint, sigchld)
         except BaseException:
             traceback.print_exc()
             _send(status_w, _IN_PLACE)
@@ -486,7 +316,7 @@ def leave_runner():
     os.close(status_w)
     os.close(lifeline_r)
     os.waitpid(middle, 0)
-    status = _wait_for_status(status_r, lifeline_w)
+    status = _wait_for_status(status_r)
     os.close(status_r)
     if status == _IN_PLACE:
         stay(lifeline_w)
