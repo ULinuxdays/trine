@@ -11,7 +11,7 @@ from . import __version__, paths
 from .config import DEFAULTS, TOOLS, ConfigError, fmt_tokens, load_config, parse_tokens
 from .context import worker_context
 from .engine import run_mode
-from .jobs import Jobs, TrioError, usage_line
+from .jobs import Jobs, TrioError, usage_line, usage_period
 from .paths import StateError
 from .store import ACTIVE
 
@@ -231,15 +231,20 @@ def _usage_line(label: str, entry: dict) -> str:
     return line + (" ~estimated" if entry["estimated"] else "")
 
 
-def cmd_usage(jobs: Jobs, args) -> int:
+def check_days(args) -> None:
+    """Refuse a bad --days before the store is opened."""
     bad = TrioError("--days must be a whole number of days, 1 or more")
     if not re.fullmatch(r"[0-9]{1,6}", args.days) or int(args.days) < 1:
         raise bad
-    days = int(args.days)
     try:
-        rows = jobs.usage_by_day(days)
+        usage_period(int(args.days))
     except (OverflowError, ValueError, OSError):   # more days than there are dates
         raise bad from None
+
+
+def cmd_usage(jobs: Jobs, args) -> int:
+    days = int(args.days)
+    rows = jobs.usage_by_day(days)
     if not rows:
         print(f"no jobs in the last {days} day" + ("" if days == 1 else "s"))
         return EXIT_DONE
@@ -329,7 +334,7 @@ def _parser(help_names: bool = False) -> argparse.ArgumentParser:
 
     usage = sub.add_parser("usage", help="show tokens used per day")
     usage.add_argument("--days", default="7", help="how many days, today included (default 7)")
-    usage.set_defaults(handler=cmd_usage)
+    usage.set_defaults(handler=cmd_usage, check=check_days)
 
     sub.add_parser("mcp", help="serve trio's tools over MCP on stdio") \
         .set_defaults(plain=cmd_mcp)
@@ -359,6 +364,8 @@ def main(argv: "list[str] | None" = None) -> int:
         if hasattr(args, "plain"):
             code = args.plain(args)
         else:
+            if hasattr(args, "check"):   # arguments that need no store are checked first
+                args.check(args)
             jobs = _jobs()
             try:
                 code = args.handler(jobs, args)

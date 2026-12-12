@@ -28,6 +28,14 @@ def shown_status(run: dict, jobs: list) -> str:
     return run["status"]
 
 
+def usage_period(days: int, now: "float | None" = None) -> tuple:
+    """(today, the first second of the last `days` local calendar days). Raises OverflowError,
+    ValueError or OSError for a range of days too large to be dates."""
+    today = datetime.date.fromtimestamp(time.time() if now is None else now)
+    first = today - datetime.timedelta(days=days - 1)
+    return today, datetime.datetime.combine(first, datetime.time.min).timestamp()
+
+
 class TrioError(Exception):
     pass
 
@@ -69,11 +77,9 @@ class Jobs:
     def usage_by_day(self, days: int, now: "float | None" = None) -> list:
         """What jobs counted on each of the last `days` local calendar days, newest day first.
 
-        A job belongs to the day it was created. Raises OverflowError for a range of days that
-        is too large to be dates."""
-        today = datetime.date.fromtimestamp(time.time() if now is None else now)
-        first = today - datetime.timedelta(days=days - 1)
-        start = datetime.datetime.combine(first, datetime.time.min).timestamp()
+        A job belongs to the day it was created. A range of days too large to be dates
+        raises as `usage_period` does."""
+        today, start = usage_period(days, now)
         per_day = {}
         for job in self.store.jobs_created_since(start):
             day = datetime.date.fromtimestamp(job["created"])

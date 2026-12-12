@@ -64,6 +64,15 @@ class StoreTests(TrioTestCase):
             self.store.update_job("j" + digits, status="done")   # names nothing: changes nothing
         self.assertEqual(self.store.get_job("j1")["status"], "queued")
 
+    def test_jobs_created_since_reads_only_what_usage_needs(self):
+        self.run1()
+        self.store.create_job(run_id="r1", tool="codex", prompt="p" * 1000, usage=Usage(5, 1, 2))
+        self.store.update_job("j1", result="r" * 1000, structured={"a": 1})
+        [job] = self.store.jobs_created_since(0)
+        self.assertEqual(set(job), {"id", "tool", "usage", "created"})
+        self.assertEqual((job["id"], job["tool"], job["usage"]), ("j1", "codex", Usage(5, 1, 2)))
+        self.assertEqual(self.store.jobs_created_since(job["created"] + 1), [])
+
     def test_rollback_open_transaction(self):
         self.store.rollback_open_transaction()   # nothing open: does nothing
         self.store.conn.execute("BEGIN IMMEDIATE")

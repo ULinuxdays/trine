@@ -999,6 +999,34 @@ class UsageCommandTests(CliTestCase):
         self.assertIn("  usage     show tokens used per day\n", self.ok("--help"))
 
 
+class UsageDaysCheckTests(CliTestCase):
+    """--days is checked before the store is opened."""
+    REFUSAL = "trio: --days must be a whole number of days, 1 or more\n"
+
+    def test_a_bad_days_value_creates_no_state_folder(self):
+        self.assertFalse(self.home.exists())
+        for bad in ("0", "x", "1000000", "999999"):
+            self.assertEqual(self.fails("usage", "--days", bad), self.REFUSAL, bad)
+            self.assertFalse(self.home.exists(), bad)
+
+    def test_a_bad_days_value_with_an_unusable_state_folder(self):
+        state = self.tmp / "state-file"
+        state.write_text("not a folder")
+        for bad in ("0", "999999"):
+            self.assertEqual(self.fails("usage", "--days", bad, TRIO_HOME=str(state)),
+                             self.REFUSAL, bad)
+
+    def test_only_the_date_arithmetic_is_taken_for_a_bad_days_value(self):
+        broken = ValueError("not about days")
+        with mock.patch.object(Store, "jobs_created_since", side_effect=broken), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(ValueError) as cm:
+                main(["usage", "--days", "3"])
+        self.assertIs(cm.exception, broken)
+        self.assertEqual(err.getvalue(), "")
+
+
 class HelpNamesTheChoicesTests(CliTestCase):
     MODE = "mode"
 

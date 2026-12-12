@@ -181,9 +181,11 @@ class Store:
         return [self._row_to_dict(r, _JOB_FIELDS, "j") for r in rows]
 
     def jobs_created_since(self, since: float) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM jobs WHERE created >= ? ORDER BY n", (since,)).fetchall()
-        return [self._row_to_dict(r, _JOB_FIELDS, "j") for r in rows]
+        """Only what counting usage needs: id, tool, usage and created."""
+        rows = self.conn.execute("SELECT n, tool, usage, created FROM jobs WHERE created >= ? "
+                                 "ORDER BY n", (since,)).fetchall()
+        return [{"id": f"j{r['n']}", "tool": r["tool"], "usage": _decode("usage", r["usage"]),
+                 "created": r["created"]} for r in rows]
 
     def update_job(self, job_id, **fields) -> None:
         self._update("jobs", _JOB_FIELDS, "j", job_id, fields)
