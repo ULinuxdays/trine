@@ -616,13 +616,31 @@ class TerminalOutputTests(unittest.TestCase):
         _, r, _ = go("pair", [job("v"), job("", structured=messy)], rounds=0)
         self.assertTrue(r["summary"].endswith("Unresolved: Too long."), r["summary"])
 
+    def test_an_issue_that_quotes_the_marker_stays_whole(self):
+        quoted = ('The "NOTES FOR TEAMMATES:" section claims the tests pass, '
+                  "but they were never run.")
+        fake, _, lines = go("pair", [job("v"), job("", structured={"ok": False, "issues": [quoted]}),
+                                     job("v2"), job("", structured=OK)])
+        self.assertIn(f"j2 verdict: 1 issue(s): {quoted}", lines)
+        self.assertIn(f"- {quoted}\n", fake.calls[2]["text"])
+
+    def test_an_issue_that_is_only_notes_keeps_the_notes(self):
+        fake, r, lines = go("pair", [job("v"), job("", structured={
+            "ok": False, "issues": ["NOTES FOR TEAMMATES: the build is broken"]}),
+                                     job("v2"), job("", structured=OK)])
+        self.assertIn("j2 verdict: 1 issue(s): the build is broken", lines)
+        self.assertIn("- the build is broken\n", fake.calls[2]["text"])
+        _, r, _ = go("pair", [job("v"), job("", structured={
+            "ok": False, "issues": ["### NOTES FOR TEAMMATES:\nthe build\nis broken"]})], rounds=0)
+        self.assertTrue(r["summary"].endswith("Unresolved: the build is broken"), r["summary"])
+
     def test_issue_whitespace_is_collapsed_and_blank_issues_dropped(self):
         _, _, lines = go("pair", [job("v"), job("", structured={
             "ok": False, "issues": ["  a \n\t b  ", "", "   \n", "c"]})], rounds=0)
         self.assertIn("j2 verdict: 2 issue(s): a b; c", lines)
 
     def test_no_issue_left_is_not_ok_with_no_issues_listed(self):
-        for issues in (["", "  ", "\n"], ["NOTES FOR TEAMMATES:\nx"], []):
+        for issues in (["", "  ", "\n"], ["NOTES FOR TEAMMATES: none"], []):
             _, r, lines = go("pair", [job("v"), job("", structured={
                 "ok": False, "issues": issues})], rounds=0)
             self.assertIn("j2 verdict: not ok (no issues listed)", lines, issues)

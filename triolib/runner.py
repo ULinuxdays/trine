@@ -36,14 +36,24 @@ NOTES_LIMIT = 1000
 _NO_NOTES = {"", "none", "n/a", "na", "nothing", "no notes"}
 _NOTE_TRIM = string.whitespace + ".!*_\"'`"
 _SAYS_NONE = re.compile(r"(none|nothing)\.\s")   # "None. This job only asked for one word."
-_HEADING_LEFTOVER = string.whitespace + "#*_>"   # what a markdown heading leaves behind
+# A notes section starts at a line that, after whitespace and markdown heading marks, opens
+# with the marker; the marker anywhere else in a line is ordinary text.
+_NOTES_LINE = re.compile(r"^(?:[^\S\n]|[#*_>])*" + re.escape(NOTES_MARKER), re.MULTILINE)
+
+
+def _last_notes_line(text: str) -> "re.Match | None":
+    found = None
+    for found in _NOTES_LINE.finditer(text):
+        pass
+    return found
 
 
 def notes_from(text: str) -> str:
     """The notes after the last marker, or "" when there are none or they say nothing."""
-    if NOTES_MARKER not in text:
+    marker = _last_notes_line(text)
+    if marker is None:
         return ""
-    notes = text.rsplit(NOTES_MARKER, 1)[1].lstrip(string.whitespace + "*_").strip()
+    notes = text[marker.end():].lstrip(string.whitespace + "*_").strip()
     said = notes.strip(_NOTE_TRIM).lower()
     if said in _NO_NOTES or _SAYS_NONE.match(said):
         return ""
@@ -51,12 +61,9 @@ def notes_from(text: str) -> str:
 
 
 def answer_without_notes(text: str) -> str:
-    """The answer before the last notes marker; the whole text when there is none."""
-    if NOTES_MARKER not in text:
-        return text
-    answer = text.rsplit(NOTES_MARKER, 1)[0].rstrip()
-    rest, _, last = answer.rpartition("\n")
-    return rest.rstrip() if not last.strip(_HEADING_LEFTOVER) else answer
+    """The answer before the last notes section; the whole text when there is none."""
+    marker = _last_notes_line(text)
+    return text if marker is None else text[:marker.start()].rstrip()
 
 
 def pid_alive(pid: int) -> bool:

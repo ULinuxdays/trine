@@ -1,7 +1,7 @@
 """Step engine for `trio run`: steps through a flow when no agent is in charge."""
 from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens
 from .jobs import BudgetReserved, OverBudget, TrioError
-from .runner import answer_without_notes
+from .runner import answer_without_notes, notes_from
 
 EMBED_BUDGET = 60000   # bytes of answers embedded in one prompt
 PIECE_LIMIT = 20000    # bytes for one embedded answer
@@ -59,6 +59,11 @@ def cut(text, pieces: int = 1) -> str:
 
 def as_list(value) -> list:
     return value if isinstance(value, list) else []
+
+
+def _issue_text(issue: str) -> str:
+    """An issue without a notes section; an issue that is nothing but notes is its notes."""
+    return answer_without_notes(issue).strip() or notes_from(issue)
 
 
 class _Stop(Exception):
@@ -137,7 +142,7 @@ class _Engine:
         v = job.get("structured")
         if not isinstance(v, dict) or not isinstance(v.get("ok"), bool):
             raise _Stop("checker returned no verdict")
-        issues = [" ".join(answer_without_notes(str(i)).split()) for i in as_list(v.get("issues"))]
+        issues = [" ".join(_issue_text(str(i)).split()) for i in as_list(v.get("issues"))]
         issues = [i for i in issues if i]
         if v["ok"]:
             said = "ok"

@@ -196,7 +196,9 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(self.store.messages(self.run_row["id"]), [])
 
     def test_board_gets_nothing_without_notes(self):
-        for text in ("word " * 200, "all good\nNOTES FOR TEAMMATES: none"):
+        for text in ("word " * 200, "all good\nNOTES FOR TEAMMATES: none",
+                     'The "NOTES FOR TEAMMATES:" section claims the tests pass, '
+                     "but they were never run."):
             self.replies({"match": "", "text": text})
             run_job(self.job())
             self.assertEqual(self.store.messages(self.run_row["id"]), [], text)
@@ -233,6 +235,20 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(answer_without_notes("see **bold**\nNOTES FOR TEAMMATES:\n- x"),
                          "see **bold**")
         self.assertEqual(answer_without_notes("### NOTES FOR TEAMMATES:\n- x"), "")
+
+    def test_a_marker_counts_only_at_the_start_of_a_line(self):
+        quoted = ('The "NOTES FOR TEAMMATES:" section claims the tests pass, '
+                  "but they were never run.")
+        self.assertEqual(answer_without_notes(quoted), quoted)
+        self.assertEqual(notes_from(quoted), "")
+        text = "a\nNOTES FOR TEAMMATES:\nx says NOTES FOR TEAMMATES: y"
+        self.assertEqual(notes_from(text), "x says NOTES FOR TEAMMATES: y")
+        self.assertEqual(answer_without_notes(text), "a")
+        self.assertEqual(answer_without_notes("done\n  > NOTES FOR TEAMMATES:\n- x"), "done")
+        self.assertEqual(notes_from("done\n \t## **NOTES FOR TEAMMATES:**\n- x"), "- x")
+        for text in ("see the NOTES FOR TEAMMATES: part", "- NOTES FOR TEAMMATES: x",
+                     "1. NOTES FOR TEAMMATES: x", "`NOTES FOR TEAMMATES:` x"):
+            self.assertEqual((notes_from(text), answer_without_notes(text)), ("", text), text)
 
     def test_notes_from_drops_emphasis_before_the_notes(self):
         self.assertEqual(notes_from("a\n**NOTES FOR TEAMMATES:**\n- x"), "- x")
