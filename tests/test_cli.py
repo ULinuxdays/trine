@@ -629,6 +629,44 @@ class InspectTests(CliTestCase):
                                          r"\([^\n]+\)\n$")
             self.assertNotIn("Traceback", out.stderr)
 
+    def test_control_characters_from_a_model_are_not_printed(self):
+        answer_text = "\x1b[31mred\x1b[0m\r\nnext\x07\tand\x9b\x7f\x01 more"
+        shown = "?[31mred?[0m\nnext?\tand??? more"
+        bad = {"ok": False, "issues": ["bad\x1b[2J"]}
+        os.environ["FAKE_REPLIES"] = json.dumps([
+            {"match": "Check this work", "structured": bad},
+            {"match": "check it again", "structured": bad},
+            {"match": "write hello", "text": answer_text},
+            {"match": "A checker found", "text": answer_text}])
+        run = subprocess.run([str(TRIO), "run", "--mode", "pair", "write hello"], cwd=self.work,
+                             env=self.env(), capture_output=True, timeout=TIMEOUT)
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        log = subprocess.run([str(TRIO), "log", "j1"], cwd=self.work, env=self.env(),
+                             capture_output=True, timeout=TIMEOUT)
+        self.assertEqual(log.returncode, 0, log.stderr)
+        for out in (run.stdout, log.stdout):
+            text = out.decode("utf-8")
+            self.assertIn(shown, text)
+            for byte in (b"\x1b", b"\x07", b"\r", b"\x01", b"\x7f", "\x9b".encode()):
+                self.assertNotIn(byte, out)
+        self.assertIn("j2 verdict: 1 issue(s): bad?[2J", run.stdout.decode())
+        self.assertIn("Unresolved: bad?[2J", run.stdout.decode())
+
+    def test_status_and_log_show_no_control_characters(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t", mode="pair\x1b", spend="low", ceiling=0)
+        store.create_job(run_id="r1", tool="codex", role="worker", tier="low",
+                         status="failed", error="tool said \x1b[31mno\x07")
+        status = self.trio("status", "r1")
+        self.assertNotIn("\x1b", status.stdout)
+        self.assertIn("run r1 · pair? · low", status.stdout)
+        log = self.ok("log", "j1")
+        self.assertEqual(log.splitlines()[0], "job j1 failed: tool said ?[31mno?")
+
+    def test_shown(self):
+        self.assertEqual(cli.shown("a\tb\nc\r\nd\x1b\x7f\x80\x9f\xa0é✓"),
+                         "a\tb\nc\nd????\xa0é✓")
+
     def test_stop_a_running_job_says_it_is_cancelling(self):
         store = self.store()
         jobs = Jobs(store=store, config=load_config(), spawn=LookAlikes(self))

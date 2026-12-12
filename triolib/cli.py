@@ -1,6 +1,5 @@
 """The `trio` command: start a team run from a terminal, and inspect or control runs."""
 import argparse
-import functools
 import os
 import re
 import signal
@@ -22,7 +21,17 @@ EXIT_DONE, EXIT_STOPPED, EXIT_ERROR, EXIT_UNRESOLVED, EXIT_INTERRUPTED = 0, 1, 2
 CANNOT_CONTINUE = ("this run cannot be continued from the terminal: "
                    "start it again with a higher --cap")
 
-say = functools.partial(print, flush=True)   # progress must reach a pipe as it happens
+_UNSHOWN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # control characters but \t and \n
+
+
+def shown(text) -> str:
+    """Text from a model or a tool made safe for a terminal: no carriage returns, and `?`
+    for every other control character except newline and tab."""
+    return _UNSHOWN.sub("?", str(text).replace("\r", ""))
+
+
+def say(line) -> None:
+    print(shown(line), flush=True)   # progress must reach a pipe as it happens
 
 
 def _ceiling(tokens) -> str:
@@ -168,11 +177,11 @@ def cmd_status(jobs: Jobs, args) -> int:
     if not runs:
         print("no runs yet")
     for run in runs:
-        print(f"run {run['id']} · {run['mode']} · {run['spend']} · {run['status']} · "
-              f"ceiling {_ceiling(run['ceiling'])}")
+        print(shown(f"run {run['id']} · {run['mode']} · {run['spend']} · {run['status']} · "
+                    f"ceiling {_ceiling(run['ceiling'])}"))
         for job in run["jobs"]:
-            print(f"{job['id']} {job['tool']} {job['role']}@{job['tier']} {job['status']} "
-                  f"{fmt_tokens(job['counted'])}")
+            print(shown(f"{job['id']} {job['tool']} {job['role']}@{job['tier']} {job['status']} "
+                        f"{fmt_tokens(job['counted'])}"))
         print(usage_line(run))
     return EXIT_DONE
 
@@ -182,9 +191,10 @@ def cmd_log(jobs: Jobs, args) -> int:
     if job is None:
         raise TrioError(f"no such job {args.job}")
     if job["result"]:
-        print(job["result"])
+        print(shown(job["result"]))
     else:
-        print(f"job {job['id']} {job['status']}" + (f": {job['error']}" if job["error"] else ""))
+        print(shown(f"job {job['id']} {job['status']}"
+                    + (f": {job['error']}" if job["error"] else "")))
     print(f"raw output: {paths.log_path(job['id'])}")
     return EXIT_DONE
 
