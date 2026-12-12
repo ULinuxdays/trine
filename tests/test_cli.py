@@ -119,6 +119,12 @@ class CliTestCase(TrioTestCase):
 
 
 class RunTests(CliTestCase):
+    def test_blank_task(self):
+        for task in ("", "   "):
+            self.assertEqual(self.fails("run", task),
+                             "trio: the task is empty; say what the team should do\n")
+        self.assertIsNone(self.store().get_run("r1"))
+
     def test_status_shows_idle_for_an_active_run_without_live_jobs(self):
         self.store().create_run(cwd=str(self.tmp), task="t")
         self.assertEqual(self.ok("status", "r1").splitlines()[0].split(" · ")[3], "idle")
@@ -524,12 +530,14 @@ class InterruptTests(CliTestCase):
 
 class OutputAndFolderTests(CliTestCase):
     def test_file_error(self):
-        error = PermissionError(errno.EACCES, "Permission denied", "/tmp/a\nfile")
+        # Python escapes the filename in str(error), but leaves strerror verbatim.
+        error = PermissionError(errno.EACCES, "Permission\n\x1bdenied", "/tmp/a\n\x1bfile")
         with mock.patch.object(cli, "_dispatch", side_effect=error), \
                 mock.patch.object(cli, "_silence_stdout"), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(main([]), cli.EXIT_STOPPED)
-        self.assertEqual(err.getvalue(), f"trio: {error}\n")
+        self.assertEqual(err.getvalue(),
+                         f"trio: [Errno {errno.EACCES}] Permission ?denied: {error.filename!r}\n")
 
     def test_control_key(self):
         self.config_file.write_text(r'"bad\u001b[31m\t\u007f\u009bkey" = 1')
@@ -780,6 +788,23 @@ class InspectTests(CliTestCase):
         store.update_job("j1", status="running")
         self.assertEqual(self.ok("stop", "j1"),
                          "job j1: cancel requested; it stops within a few seconds\n")
+
+    def test_log_partial(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t")
+        store.create_job(run_id="r1", tool="codex", role="worker", tier="low",
+                         status="cancelled", error="user\x1b stop\nrequested", result="partial")
+        self.assertEqual(self.ok("log", "j1").splitlines()[:2],
+                         ["job j1 cancelled: user? stop requested", "partial"])
+
+    def test_log_dead_runner(self):
+        store = self.store()
+        store.create_run(cwd=str(self.work), task="t")
+        store.create_job(run_id="r1", tool="codex", role="worker", tier="low",
+                         status="running", pid=os.getpid())
+        self.assertEqual(self.ok("log", "j1").splitlines()[0],
+                         "job j1 failed: runner exited unexpectedly")
+        self.assertEqual(store.get_job("j1")["status"], "failed")
 
     def test_log_of_a_failed_job_and_stop_job(self):
         store = self.store()

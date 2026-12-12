@@ -116,6 +116,33 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn(want, " ".join(text.split()))
         self.assertLess(len(text.splitlines()), 115)
 
+    def test_doctor_and_remove_lines(self):
+        repo = Path(__file__).resolve().parent.parent
+        readme = " ".join((repo / "README.md").read_text().split())
+        self.assertIn("and the ~/.local/bin/trio link; exits non-zero on any problem", readme)
+        self.assertIn("This removes the registrations, the skill files and the link, reporting "
+                      "any failed removal as `✗` and exiting non-zero.", readme)
+
+    def test_design_doc_agrees_with_cli_and_metering(self):
+        repo = Path(__file__).resolve().parent.parent
+        text = (repo / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
+        flat = " ".join(text.split())
+        self.assertNotIn("raises it on a run that has stopped", flat)
+        self.assertIn("`trio cap <run> <tokens>` raises it on a run an agent inside a tool is "
+                      "still driving", flat)
+        self.assertNotIn("the manager or you can continue it with `reply`", flat)
+        self.assertIn("so the manager can continue it through the MCP `reply` tool once there "
+                      "is room.", flat)
+        self.assertIn("Claude's usage is not fully live: most of its output tokens are only "
+                      "counted at the final event.", flat)
+        from triolib import cli
+        cmds = list(cli._parser()._subparsers._group_actions[0].choices)
+        pieces_cli = next(line for line in text.splitlines() if line.startswith("| CLI |"))
+        files_cli = next(line for line in text.splitlines() if "triolib/cli.py" in line)
+        for cmd in cmds:
+            self.assertIn(cmd, pieces_cli)
+            self.assertIn(cmd, files_cli)
+
 
 class RunFieldsTests(TrioTestCase):
     def setUp(self):

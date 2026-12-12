@@ -11,7 +11,7 @@ tools you put on a team, signed in.
 
 ```
 ./trio setup     # registers trio in each tool, installs the skill, links ~/.local/bin/trio
-trio doctor      # checks each tool: found, version, signed in, trio registered, skill installed
+trio doctor      # checks each tool (found, version, signed in, trio registered, skill installed) and the ~/.local/bin/trio link; exits non-zero on any problem
 ```
 
 `setup` creates `~/.config/trio/config.toml` if missing and prints each change. Open sessions
@@ -110,5 +110,5 @@ already running finish.
 trio setup --remove
 ```
 
-This removes the registrations, the skill files and the link. It leaves the config and
-the state folder and prints where they are.
+This removes the registrations, the skill files and the link, reporting any failed removal
+as `✗` and exiting non-zero. It leaves the config and the state folder and prints where they are.

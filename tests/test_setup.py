@@ -368,10 +368,50 @@ class RemoveTests(SetupTestCase):
         self.assertIn(f"✗ link: {self.link()} points to {other}, not this repo's trio; "
                       "left alone; remove it yourself if it is stale", self.lines)
 
-    def test_remove_ignores_unregister_failures(self):
-        os.environ.update(FAKE_EXIT="1", FAKE_STDERR="no such server")
-        self.assertEqual(self.setup(remove=True), 0, self.lines)
+    def test_remove_ignores_not_registered_errors(self):
+        for msg in ("No user-scoped MCP server found with name: trio",
+                    "Error: No MCP server named 'trio' found.",
+                    'error: MCP server "trio" not found',
+                    "no such server",
+                    "server trio is not registered",
+                    "server trio does not exist"):
+            with self.subTest(msg=msg):
+                os.environ.update(FAKE_EXIT="1", FAKE_STDERR=msg)
+                self.assertEqual(self.setup(remove=True), 0, self.lines)
+                for tool in TOOL_ORDER:
+                    self.assertTrue(any(line.startswith(f"✓ {tool}: asked ")
+                                        for line in self.lines), (tool, msg, self.lines))
+
+    def test_remove_reports_failing_mcp_remove(self):
+        os.environ.update(FAKE_EXIT="1", FAKE_STDERR="first line\nboom:\x1b[31m cannot write\x07 config\n  ")
+        self.assertEqual(self.setup(remove=True), 1, self.lines)
         self.assertEqual(len(self.calls()), 3)
+        for tool in TOOL_ORDER:
+            self.assertIn(f"✗ {tool}: boom:?[31m cannot write? config", self.lines)
+            self.assertFalse(any(line.startswith(f"✓ {tool}: asked ") for line in self.lines))
+
+    def test_remove_reports_empty_failure_and_tries_other_tools(self):
+        self.write_bins(codex="/bin/false")
+        self.assertEqual(self.setup(remove=True), 1, self.lines)
+        self.assertIn("✗ codex: exit code 1", self.lines)
+        self.assertEqual([t for t, _ in self.calls()], ["claude", "antigravity"])
+        for tool in ("claude", "antigravity"):
+            self.assertTrue(any(line.startswith(f"✓ {tool}: asked ") for line in self.lines))
+        for d in skill_dirs(self.user_home).values():
+            self.assertFalse(d.exists())
+        self.assertFalse(self.link().is_symlink())
+
+    def test_remove_reports_hung_mcp_remove_and_tries_other_tools(self):
+        slow = self.script("slow", "exec /usr/bin/sleep 10\n")
+        self.write_bins(codex=slow)
+        saved = setup_mod.TIMEOUT
+        self.addCleanup(setattr, setup_mod, "TIMEOUT", saved)
+        setup_mod.TIMEOUT = 0.5
+        self.assertEqual(self.setup(remove=True), 1, self.lines)
+        self.assertIn("✗ codex: timed out after 0.5 seconds", self.lines)
+        self.assertEqual([t for t, _ in self.calls()], ["claude", "antigravity"])
+        for tool in ("claude", "antigravity"):
+            self.assertTrue(any(line.startswith(f"✓ {tool}: asked ") for line in self.lines))
 
     def test_remove_leaves_a_linked_skill_folder(self):
         folder = skill_dirs(self.user_home)["codex"]
@@ -430,20 +470,20 @@ class DoctorTests(SetupTestCase):
         os.environ["FAKE_MCP_LIST"] = "1"
         self.fake_log.unlink()
         self.assertEqual(self.doctor(), 0, self.lines)
-        self.assertEqual(len(self.ticks()), 15, self.lines)
+        self.assertEqual(len(self.ticks()), 16, self.lines)
         self.assertEqual(self.crosses(), [])
         checks = ["found", "version", "signed in", "trio registered", "skill installed"]
-        expected = [f"✓ {tool} {check}" for tool in TOOL_ORDER for check in checks]
+        expected = [f"✓ {tool} {check}" for tool in TOOL_ORDER for check in checks] + ["✓ link"]
         self.assertEqual([re.sub(r":.*", "", line) for line in self.ticks()], expected)
         self.assertEqual(self.calls(), [
             ("claude", ["--version"]), ("claude", ["auth", "status"]), ("claude", ["mcp", "list"]),
             ("codex", ["--version"]), ("codex", ["login", "status"]), ("codex", ["mcp", "list"]),
             ("antigravity", ["--version"]), ("antigravity", ["usage"]),
             ("antigravity", ["mcp", "list"])])
+        self.assertIn(f"✓ link: {self.link()} → this repo", self.lines)
         info = [line for line in self.lines if line not in self.ticks()]
         self.assertTrue(any(str(self.config_file) in line for line in info))
         self.assertTrue(any(os.environ["TRIO_HOME"] in line for line in info))
-        self.assertTrue(any(str(self.link()) in line and "this repo" in line for line in info))
 
     def register(self, tool, *words):
         """Register `words` as trio's command in the fake tool, as the tool's own `mcp add`."""
@@ -565,7 +605,7 @@ class DoctorTests(SetupTestCase):
         self.assertEqual(self.doctor(), 1)
         self.assertEqual(self.crosses(), [f"✗ codex skill installed: {stale} is out of date; "
                                           "run trio setup"])
-        self.assertEqual(len(self.ticks()), 14)
+        self.assertEqual(len(self.ticks()), 15)
 
     def test_missing_tool(self):
         self.assertEqual(self.setup(), 0, self.lines)
@@ -575,7 +615,7 @@ class DoctorTests(SetupTestCase):
         self.assertEqual(self.doctor(), 1)
         self.assertTrue(any(line.startswith("✗ codex found") for line in self.lines))
         self.assertEqual(len([x for x in self.crosses() if x.startswith("✗ codex ")]), 5)
-        self.assertEqual(len(self.ticks()), 10)
+        self.assertEqual(len(self.ticks()), 11)
         self.assertNotIn("codex", {tool for tool, _ in self.calls()})
 
     def test_before_setup(self):
@@ -586,15 +626,41 @@ class DoctorTests(SetupTestCase):
             self.assertTrue(any(line.startswith(f"✗ {tool} skill installed")
                                 for line in self.lines))
         self.assertEqual(len(self.ticks()), 9)
-        self.assertTrue(any(str(self.link()) in line and "✓" not in line and "✗" not in line
-                            for line in self.lines))
+        self.assertIn(f"✗ link: {self.link()} missing; run trio setup", self.lines)
 
     def test_failing_checks(self):
         os.environ.update(FAKE_EXIT="1", FAKE_STDERR="not signed in")
         self.assertEqual(self.doctor(), 1)
-        self.assertEqual(len(self.crosses()), 12)   # all but found
+        self.assertEqual(len(self.crosses()), 13)   # all but found
         self.assertTrue(any(line.startswith("✗ claude signed in") and "not signed in" in line
                             for line in self.lines))
+
+    def test_doctor_fails_when_link_is_missing_or_wrong(self):
+        self.assertEqual(self.setup(), 0, self.lines)
+        os.environ["FAKE_MCP_LIST"] = "1"
+
+        self.link().unlink()
+        self.assertEqual(self.doctor(), 1, self.lines)
+        self.assertEqual(self.crosses(), [f"✗ link: {self.link()} missing; run trio setup"])
+
+        other = self.tmp / "other-trio"
+        other.write_text("#!/bin/sh\n")
+        self.link().symlink_to(other)
+        self.assertEqual(self.doctor(), 1, self.lines)
+        self.assertEqual(self.crosses(),
+                         [f"✗ link: {self.link()} → {os.path.realpath(other)}, not this repo"])
+
+        gone = self.tmp / "gone-trio"
+        self.link().unlink()
+        self.link().symlink_to(gone)
+        self.assertEqual(self.doctor(), 1, self.lines)
+        self.assertEqual(self.crosses(),
+                         [f"✗ link: {self.link()} → {os.path.realpath(gone)}, not this repo"])
+
+        self.link().unlink()
+        self.link().write_text("not a link")
+        self.assertEqual(self.doctor(), 1, self.lines)
+        self.assertEqual(self.crosses(), [f"✗ link: {self.link()} is not a link"])
 
     def test_non_utf8_version(self):
         self.write_bins(codex=self.script("odd", "printf 'v1 \\377\\n'\n"))

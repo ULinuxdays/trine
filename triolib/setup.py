@@ -19,6 +19,18 @@ TIMEOUT = 30
 REPO = Path(__file__).resolve().parent.parent
 SIGN_IN = {"claude": ["auth", "status"], "codex": ["login", "status"],
            "antigravity": ["usage"]}
+_UNSHOWN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # control characters but \t and \n
+_NOT_REGISTERED = re.compile(
+    r"\b(?:not\s+registered|no\s+such\s+server|already\s+removed"
+    r"|does\s+not\s+exist|not\s+configured)\b"
+    r"|\bno\b.*\b(?:mcp\s+)?server\b.*\bfound\b"
+    r"|\b(?:mcp\s+)?server\b.*\bnot\s+found\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_line(text: str) -> str:
+    return _UNSHOWN.sub("?", text.replace("\r", "")).replace("\n", " ").strip()
 
 
 def _bin(config: dict, tool: str) -> str:
@@ -68,7 +80,7 @@ def _run(cmd: list[str]) -> tuple[bool, str]:
     except OSError as e:
         return False, _why(e)
     if p.returncode != 0:
-        lines = [x.strip() for x in p.stderr.splitlines() if x.strip()]
+        lines = [_clean_line(x) for x in p.stderr.splitlines() if _clean_line(x)]
         return False, lines[-1] if lines else f"exit code {p.returncode}"
     return True, p.stdout
 
@@ -210,8 +222,12 @@ def _remove(repo: Path, home: Path, out) -> int:
     found = _found(config)
     for tool, cmd in zip(TOOLS, unregister_commands(config)):
         if found[tool]:
-            _run(cmd)   # not registered is fine
-            out(f"✓ {tool}: asked {_bin(config, tool)} to remove the trio MCP server")
+            done, reason = _run(cmd)
+            if done or _NOT_REGISTERED.search(reason):
+                out(f"✓ {tool}: asked {_bin(config, tool)} to remove the trio MCP server")
+            else:
+                out(f"✗ {tool}: {reason}")
+                ok = False
         else:
             out(f"✗ {tool}: {_bin(config, tool)} not found; remove its trio MCP server yourself")
             ok = False
@@ -314,7 +330,8 @@ def doctor(home: Path, out=print) -> int:
             continue
         check(tool, "found", True, shutil.which(b))
         done, text = _run([b, "--version"])
-        check(tool, "version", done, text.strip().splitlines()[0] if text.strip() else "")
+        first = _clean_line(text.replace("\r", "").strip().splitlines()[0]) if text.strip() else ""
+        check(tool, "version", done, first)
         done, text = _run([b] + SIGN_IN[tool])
         check(tool, "signed in", done, "" if done else text)
         done, text = _run([b, "mcp", "list"])
@@ -334,10 +351,15 @@ def doctor(home: Path, out=print) -> int:
     link = _link(home)
     if link.is_symlink():
         target = Path(os.path.realpath(link))
-        where = "this repo" if target == REPO / "trio" else f"{target}, not this repo"
-        out(f"link: {link} → {where}")
+        if target == REPO / "trio":
+            out(f"✓ link: {link} → this repo")
+        else:
+            out(f"✗ link: {link} → {target}, not this repo")
+            ok = False
     elif link.exists():
-        out(f"link: {link} is not a link")
+        out(f"✗ link: {link} is not a link")
+        ok = False
     else:
-        out(f"link: {link} missing; run trio setup")
+        out(f"✗ link: {link} missing; run trio setup")
+        ok = False
     return 0 if ok else 1

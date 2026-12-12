@@ -39,6 +39,13 @@ class JobsTestCase(TrioTestCase):
 
 
 class StartTests(JobsTestCase):
+    def test_blank_task(self):
+        self.jobs.start_run("lead")
+        for task in ("", "   "):
+            with self.assertRaisesRegex(TrioError, "^the task is empty$"):
+                self.jobs.start("r1", "codex", task)
+        self.assertEqual(self.store.list_jobs("r1"), [])
+
     def test_work_folder_deleted(self):
         gone = self.tmp / "gone"
         gone.mkdir()
@@ -355,6 +362,13 @@ class ReplyTests(JobsTestCase):
         super().setUp()
         self.jobs.start_run("lead")
         self.jobs.start("r1", "codex", "x", tier="low", read_only=True)
+
+    def test_blank_message(self):
+        self.finish("j1", session_id="s1")
+        for message in ("", "   "):
+            with self.assertRaisesRegex(TrioError, "^the message is empty$"):
+                self.jobs.reply("j1", message)
+        self.assertEqual(len(self.store.list_jobs("r1")), 1)
 
     def test_still_running(self):
         self.store.update_job("j1", status="running")

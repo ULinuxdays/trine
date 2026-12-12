@@ -82,7 +82,7 @@ TOOLS = [
           ["run", "tool", "task"],
           run=_name("Run id such as r1, from team_start."),
           tool=_name("Tool to do the job: claude, codex or antigravity."),
-          task=_text("Everything the tool needs to know to do the job."),
+          task=_text("Everything the tool needs to know to do the job.", minLength=1),
           role={"type": "string", "enum": ["worker", "checker", "manager"], "default": "worker",
                 "description": "worker does the work; checker reviews it read-only; manager "
                                "plans or merges read-only at the manager's tier."},
@@ -104,7 +104,7 @@ TOOLS = [
     _tool("reply", "Send a follow-up message to a finished job's session as a new job.",
           ["job", "message"],
           job=_name("Job id such as j1 whose session to continue."),
-          message=_text("The follow-up, such as fixes to make or questions to answer.")),
+          message=_text("The follow-up, such as fixes to make or questions to answer.", minLength=1)),
     _tool("board_post", "Post a short message on the run's shared board.", ["body"],
           body=_text("The message, at most 4000 characters.", maxLength=BOARD_LIMIT),
           run=_name(_RUN_OPT),

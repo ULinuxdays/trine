@@ -171,6 +171,8 @@ class Jobs:
     def start(self, run_id, tool, task, role="worker", tier=None, read_only=None,
               schema=None, board: bool = True) -> dict:
         self._refuse_workers()
+        if not task.strip():
+            raise TrioError("the task is empty")
         tool = canonical_tool(tool)
         if role not in ROLES:
             raise TrioError(f"unknown role '{role}'; use manager, checker or worker")
@@ -199,6 +201,8 @@ class Jobs:
 
     def reply(self, job_id, message, schema=None) -> dict:
         self._refuse_workers()
+        if not message.strip():
+            raise TrioError("the message is empty")
         named = self._get_job(job_id)
         last = named
 

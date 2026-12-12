@@ -73,9 +73,10 @@ schema-shaped answer, and reported token usage.
 Consequences for the build:
 
 - Stdin must be closed (`/dev/null`) for all three, or Claude and Codex wait on it.
-- Live cap enforcement is possible for Claude and Antigravity. Codex reports
-  usage only when its turn ends, so a Codex job is bounded by the time limit
-  and counted afterwards.
+- Live cap enforcement is possible for Claude and Antigravity. Claude's usage
+  is not fully live: most of its output tokens are only counted at the final
+  event. Codex reports usage only when its turn ends, so a Codex job is bounded
+  by the time limit and counted afterwards.
 - A bare "say ok" costs roughly 29k tokens on Claude (17k fresh), 15k on Codex
   (3k fresh) and 10k on Antigravity (all fresh): each worker pays its tool's
   start-up prompt. The 300k `low` ceiling therefore holds roughly a dozen jobs.
@@ -224,7 +225,9 @@ Each level also says whether jobs may use the tool's skills and slash commands
   is set to unless the config names one per tier.
 - Whoever delegates may pick a lower tier per task, never a higher one than the
   run allows. `--cap <tokens>` sets the ceiling; `trio cap <run> <tokens>`
-  raises it on a run that has stopped.
+  raises it on a run an agent inside a tool is still driving (a `trio run` that
+  stops at its ceiling cannot be continued, and is started again with a higher
+  `--cap`).
 
 **Ceiling rules**
 - At the ceiling, nothing new starts. A `reply` counts as a new job.
@@ -233,7 +236,8 @@ Each level also says whether jobs may use the tool's skills and slash commands
 - A job that passes its cap is stopped as promptly as that tool's output shows
   it, with a per-job time limit (default 30 minutes) as backstop. Its edits
   stay in the folder, its session is kept, and it is marked "stopped over cap"
-  so the manager or you can continue it with `reply` once there is room.
+  so the manager can continue it through the MCP `reply` tool once there is
+  room.
 - `day_ceiling` in the config sets a ceiling for all runs of a day together
   (0, the default, means none): once the day's total reaches it no run or job
   starts until midnight; jobs already running finish. It counts the jobs created
@@ -286,7 +290,7 @@ restriction on `delegate`.
 | Store | sqlite file under `~/.local/state/trio/` holding runs, jobs, board messages, usage; logs beside it |
 | Team | Turns mode + spend into a role sheet and briefs; steps through the mode for `trio run`; enforces tier, ceiling and depth limits |
 | MCP server (`trio mcp`) | Tools: `team_start`, `delegate`, `wait`, `reply`, `board_post`, `board_read`, `status`, `cancel` |
-| CLI | `trio run`, `status`, `log`, `stop`, `cap`, `setup`, `doctor` |
+| CLI | `trio run`, `status`, `log`, `stop`, `cap`, `usage`, `mcp`, `setup`, `doctor` |
 | Skill | One `SKILL.md` installed for all three: when to use trio, the recipe for each mode, spend etiquette |
 
 ### Rules that keep it safe
@@ -350,7 +354,7 @@ restriction on `delegate`.
   triolib/runner.py         detached per-job process
   triolib/team.py           modes, spend levels, briefs, step engine, limits
   triolib/mcp_server.py     stdio MCP server and its tools
-  triolib/cli.py            run / status / log / stop / cap / setup / doctor
+  triolib/cli.py            run / status / log / stop / cap / usage / mcp / setup / doctor
   triolib/setup.py          registers the server and skill in all three tools
   skill/SKILL.md
   tests/                    unittest, with fake claude/codex/agy from recorded output

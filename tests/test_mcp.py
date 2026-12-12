@@ -365,6 +365,18 @@ class CancelNoteTests(McpTestCase):
 
 
 class BadInputTests(McpTestCase):
+    def test_blank_text(self):
+        self.run_and_job()
+        self.store.update_job("j1", status="done", session_id="s1")
+        for text in ("", "   "):
+            for name, field, args in (("delegate", "task", {"run": "r1", "tool": "claude"}),
+                                      ("reply", "message", {"job": "j1"})):
+                with self.subTest(name=name, text=text):
+                    error = self.refused(name, {**args, field: text})
+                    self.assertIn(field, error)
+                    self.assertEqual(len(error.splitlines()), 1)
+        self.assertEqual(len(self.store.list_jobs("r1")), 1)
+
     def test_huge_wait(self):
         self.assertEqual(self.refused("wait", {"jobs": ["j9"], "seconds": 10**400}),
                          "no such job j9")

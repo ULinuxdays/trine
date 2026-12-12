@@ -199,14 +199,12 @@ def cmd_status(jobs: Jobs, args) -> int:
 
 
 def cmd_log(jobs: Jobs, args) -> int:
-    job = jobs.store.get_job(args.job)
-    if job is None:
-        raise TrioError(f"no such job {args.job}")
+    job = jobs.wait([args.job], timeout=0)[0]
+    if job["status"] != "done" or not job["result"]:
+        error = f": {job['error']}" if job["error"] else ""
+        print(shown(f"job {job['id']} {job['status']}{error}").replace("\n", " "))
     if job["result"]:
         print(shown(job["result"]))
-    else:
-        print(shown(f"job {job['id']} {job['status']}"
-                    + (f": {job['error']}" if job["error"] else "")))
     print(f"raw output: {paths.log_path(job['id'])}")
     return EXIT_DONE
 
@@ -415,5 +413,5 @@ def main(argv: "list[str] | None" = None) -> int:
     except OSError as e:
         _silence_stdout()
         detail = str(e) if e.filename is not None else e.strerror or e
-        _complain(f"trio: {detail}")
+        _complain(shown(f"trio: {detail}").replace("\n", " "))
         return EXIT_STOPPED
