@@ -891,7 +891,8 @@ class UsageCommandTests(CliTestCase):
         self.addCleanup(self.restore_zone, saved)
         os.environ["TZ"] = self.ZONE
         time.tzset()
-        self.today = datetime.date.today()
+        self.now = time.time()   # the one clock reading both the test and the command use
+        self.today = datetime.date.fromtimestamp(self.now)
         self.store_ = self.store()
         self.run_id = self.store_.create_run(cwd=str(self.work), task="t")["id"]
 
@@ -917,7 +918,15 @@ class UsageCommandTests(CliTestCase):
                                  (self.at(days_ago, **when), int(job["id"][1:])))
 
     def usage(self, *args):
-        return self.ok("usage", *args, TZ=self.ZONE)
+        """`trio usage` in-process on the test's clock: midnight cannot pass in between."""
+        by_day = Jobs.usage_by_day
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(Jobs, "usage_by_day",
+                               lambda jobs, days: by_day(jobs, days, now=self.now)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["usage", *args])
+        self.assertEqual((code, err.getvalue()), (0, ""), out.getvalue())
+        return out.getvalue()
 
     def test_lines_per_day_newest_first_and_total(self):
         self.job(0, "claude", 200000, 51000)
@@ -1028,8 +1037,6 @@ class UsageDaysCheckTests(CliTestCase):
 
 
 class HelpNamesTheChoicesTests(CliTestCase):
-    MODE = "mode"
-
     def run_help(self):
         return " ".join(self.ok("run", "--help").split())
 

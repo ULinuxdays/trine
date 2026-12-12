@@ -765,6 +765,12 @@ class ReadmeTests(SetupTestCase):
 
 
 class DesignDocTests(SetupTestCase):
+    def test_real_tool_findings_are_wrapped(self):
+        text = (REPO / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
+        section = text.split("### Real-tool findings", 1)[1].split("\n## ", 1)[0]
+        long = [line for line in section.splitlines() if len(line) > 85]
+        self.assertEqual(long, [])
+
     def test_lines_of_this_wave(self):
         text = (REPO / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
         flat = " ".join(text.split())
