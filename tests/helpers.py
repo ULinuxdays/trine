@@ -4,6 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from outside_runner import leave_runner
+
+leave_runner()   # before any test: under a trio runner the tests restart outside it
+
 ROOT = Path(__file__).resolve().parent
 FIXTURES = ROOT / "fixtures"
 FAKES = ROOT / "fakes"
