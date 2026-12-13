@@ -44,6 +44,10 @@ def kill_quietly(pid):
         pass
 
 
+def spawn_missing_runner(job_id, program="", *, depth):
+    return 999999999
+
+
 def restore_env(key, value):
     if value is None:
         os.environ.pop(key, None)
@@ -87,7 +91,7 @@ class RunnerTestCase(TrioTestCase):
             self.config_file.read_text().replace(self.fake_bin(tool), str(path)))
 
     def start_runner(self, job_id):
-        pid = spawn_runner(job_id)
+        pid = spawn_runner(job_id, depth=0)
         self.addCleanup(self.stop_runner, pid)
         return pid
 
@@ -407,7 +411,7 @@ class RunJobTests(RunnerTestCase):
         self.store.update_run("r1", status="active", parallel=5)
         first = self.job(tool="codex", status="done", session_id=CODEX_SESSION,
                          session_total=before)
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=spawn_missing_runner)
         dead = jobs.reply(first, "go on")["id"]   # its runner is gone: the sweep fails it
         with mock.patch("triolib.jobs.ALIVE_SECONDS", 0):
             self.assertEqual(jobs.wait([dead], timeout=0)[0]["status"], "failed")
@@ -424,7 +428,7 @@ class RunJobTests(RunnerTestCase):
                               manager_tier="low")
         self.replies({"match": "first", "text": "the port is\u0000 8080\n"
                                                 "NOTES FOR TEAMMATES:\nuse port\u0000 8080"})
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=spawn_missing_runner)
         first = jobs.start("r1", "claude", "first")["id"]
         self.assertEqual(run_job(first), "done")
         self.assertIn("\x00", self.get(first)["result"])   # the answer itself is kept as it came
@@ -436,7 +440,7 @@ class RunJobTests(RunnerTestCase):
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
         self.replies({"text": "done\nNOTES FOR TEAMMATES:\nsee the log"})   # 100 + 10 a turn
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=spawn_missing_runner)
         first = jobs.start("r1", "codex", "first")["id"]
         self.assertEqual(run_job(first), "done")
         second = jobs.reply(first, "go on")["id"]
@@ -456,7 +460,7 @@ class RunJobTests(RunnerTestCase):
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
         for fail_on_notes in (False, True):
-            jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
+            jobs = Jobs(store=self.store, config=load_config(), spawn=spawn_missing_runner)
             ids = []
             for n, (fresh, output) in enumerate(turns):
                 fixture.write_text("\n".join(json.dumps(e) for e in (
@@ -488,7 +492,7 @@ class RunJobTests(RunnerTestCase):
         os.environ["FAKE_FIXTURE"] = str(fixture)
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=spawn_missing_runner)
         self.codex_turn(fixture, "t1", 50000, 100)
         first = jobs.start("r1", "codex", "first")["id"]
         self.assertEqual(run_job(first), "done")
@@ -510,7 +514,7 @@ class RunJobTests(RunnerTestCase):
         os.environ["FAKE_FIXTURE"] = str(fixture)
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=spawn_missing_runner)
         self.codex_turn(fixture, "t1", 50000, 100)
         first = jobs.start("r1", "codex", "first")["id"]
         self.assertEqual(run_job(first), "done")
@@ -1488,13 +1492,40 @@ class ProcessTests(RunnerTestCase):
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
         self.assertEqual(json.loads(self.fake_log.read_text())["pythonpath"], str(self.work))
 
+    def test_spawn_runner_keeps_higher_of_given_and_inherited_depth(self):
+        for inherited, depth, expected in [("3", 0, "3"), ("1", 2, "2"),
+                                           (None, 2, "2"), ("junk", 2, "2")]:
+            with self.subTest(inherited=inherited), mock.patch.dict(os.environ), \
+                    mock.patch.object(subprocess, "Popen") as popen, \
+                    mock.patch("triolib.context.wait_for_cmdline"):
+                restore_env("TRIO_DEPTH", inherited)
+                spawn_runner("j1", depth=depth)
+                self.assertEqual(popen.call_args.kwargs["env"]["TRIO_DEPTH"], expected)
+
+    def test_spawn_runner_requires_keyword_depth(self):
+        with mock.patch.object(subprocess, "Popen"), mock.patch("triolib.context.wait_for_cmdline"):
+            with self.assertRaises(TypeError):
+                spawn_runner("j1")
+            with self.assertRaises(TypeError):
+                spawn_runner("j1", "", 0)
+
+    def test_jobs_passes_depth_to_detached_runner(self):
+        self.config(top="max_depth = 2\n")
+        jobs = Jobs(store=self.store, depth=1)
+        run = jobs.start_run("pair", cwd=self.work)
+        job = jobs.start(run["id"], "codex", "task")
+        self.addCleanup(self.stop_runner, job["pid"])
+        [ended] = jobs.wait([job["id"]], timeout=5)
+        self.assertEqual(ended["status"], "done", ended["error"])
+        self.assertEqual(json.loads(self.fake_log.read_text())["env"]["TRIO_DEPTH"], "2")
+
     def test_spawn_runner_drops_job_marker(self):
         for marker in (None, "", "j42"):
             with self.subTest(marker=marker), mock.patch.dict(os.environ, clear=True), \
                     mock.patch.object(subprocess, "Popen") as popen, \
                     mock.patch("triolib.context.wait_for_cmdline"):
                 restore_env("TRIO_JOB", marker)
-                spawn_runner("j1")
+                spawn_runner("j1", depth=0)
                 self.assertNotIn("TRIO_JOB", popen.call_args.kwargs["env"])
 
     def test_nested_job_survives_parent_cleanup(self):
@@ -1872,7 +1903,7 @@ class StoppedBeforeUsageTests(RunnerTestCase):
         j = self.job(tool="codex", cap=30001, prompt=self.PROMPT)
         self.assertEqual(self.cancelled(j), "cancelled")
         self.assertEqual(self.get(j)["usage"], Usage(20001, 0, 0, True))   # ceil(30001 / 1.5)
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=spawn_missing_runner)
         self.assertGreaterEqual(jobs.counted(self.get(j)), 30001)
         self.assertTrue(jobs.status("r1")["runs"][0]["by_tool"]["codex"]["estimated"])
 

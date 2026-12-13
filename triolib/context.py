@@ -4,7 +4,7 @@ import re
 import time
 from pathlib import Path
 
-from .config import ConfigError, canonical_tool
+from .config import MAX_DEPTH, ConfigError, canonical_tool
 from .runner import BOOTSTRAP, RUNNER_MODULE, claimed_depth, pid_alive
 from .store import Store
 
@@ -76,6 +76,10 @@ def wait_for_cmdline(pid: int, tail: list[str], timeout: float = 10.0,
 
 def runner_ancestors(pid=None, read_ppid=read_ppid, read_cmdline=read_cmdline) -> list[str]:
     """Job ids of ancestor processes that are trio runners, nearest first."""
+    return [job for _, job in _runner_processes(pid, read_ppid, read_cmdline)]
+
+
+def _runner_processes(pid, read_ppid, read_cmdline):
     found, seen = [], set()
     current = os.getpid() if pid is None else pid
     for _ in range(_MAX_HOPS):
@@ -88,9 +92,34 @@ def runner_ancestors(pid=None, read_ppid=read_ppid, read_cmdline=read_cmdline) -
         except (OSError, ValueError, IndexError):
             break
         if job is not None:
-            found.append(job)
+            found.append((parent, job))
         current = parent
     return found
+
+
+def read_environ(pid: int) -> bytes:
+    return Path(f"/proc/{pid}/environ").read_bytes()
+
+
+def worker_depth_and_job(environ=os.environ, pid=None, read_ppid=read_ppid,
+                         read_cmdline=read_cmdline, read_environ=read_environ):
+    """Return the depth and nearest runner's job without consulting the store."""
+    runners = _runner_processes(pid, read_ppid, read_cmdline)
+    depth = max(claimed_depth(environ), len(runners))
+    job = None
+    if runners:
+        # Detached runners lose earlier ancestors. Their initial environment records
+        # the caller's depth even when a tool strips the variable from its children.
+        nearest, job = runners[0]
+        try:
+            for entry in read_environ(nearest).split(b"\0"):
+                if entry.startswith(b"TRIO_DEPTH="):
+                    depth = max(depth, int(entry.removeprefix(b"TRIO_DEPTH=")) + 1)
+                    break
+        except (OSError, ValueError):
+            pass   # the ancestor count still includes this runner
+    # Larger depths deny the same actions and may be too large to print.
+    return min(depth, MAX_DEPTH + 1), job
 
 
 def _run_of(job_id: str) -> "str | None":
@@ -103,12 +132,8 @@ def _run_of(job_id: str) -> "str | None":
 
 
 def worker_context(environ=os.environ) -> dict:
-    ancestors = runner_ancestors()
-    claimed = claimed_depth(environ)
-    # The environment can only raise the depth: a worker's shell cannot reset it.
-    depth = max(claimed, len(ancestors))
-
-    job = environ.get("TRIO_JOB") or (ancestors[0] if ancestors else None)
+    depth, nearest_job = worker_depth_and_job(environ)
+    job = environ.get("TRIO_JOB") or nearest_job
     run = environ.get("TRIO_RUN") or (_run_of(job) if job else None)
 
     caller = None

@@ -262,7 +262,7 @@ class Jobs:
             program = self._program(built["tool"])
             job = self.store.create_job(run_id=run["id"], cap=cap, status="queued", **built)
         try:
-            pid = self.spawn(job["id"], program)
+            pid = self.spawn(job["id"], program, depth=self.depth)
         except OSError as e:
             self.store.update_job(job["id"], status="failed", finished=time.time(),
                                   error=f"cannot start runner: {e.strerror or e}")

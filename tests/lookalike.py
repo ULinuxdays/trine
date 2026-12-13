@@ -34,7 +34,7 @@ class LookAlikes:
         self.command = fake_runner(testcase, _SLEEP)
         testcase.addCleanup(self.kill_all)
 
-    def __call__(self, job_id: str, program: str = "") -> int:
+    def __call__(self, job_id: str, program: str = "", *, depth: int) -> int:
         self.calls.append(job_id)
         return self._start(self.command[:-1] + [str(job_id)]).pid
 

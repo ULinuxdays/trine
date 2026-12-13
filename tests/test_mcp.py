@@ -869,6 +869,27 @@ class ServeTests(McpTestCase):
         self.assertEqual(replies[2]["result"]["content"][0]["text"], WORKER_REFUSAL)
         self.assertNotIn("Traceback", err.getvalue())
 
+    def test_nested_worker_without_depth_gets_no_tools_even_if_run_lookup_fails(self):
+        self.write_config(top_toml="max_depth = 2")
+        inner = """from unittest import mock
+import sys
+from triolib.mcp_server import serve
+request = sys.stdin.buffer.read()
+serve([request])
+with mock.patch("triolib.context._run_of", side_effect=OSError):
+    serve([request])
+"""
+        outer = ("import os, subprocess, sys; "
+                 "os.environ.pop('TRIO_DEPTH'); "
+                 f"sys.exit(subprocess.run([sys.executable, '-c', {inner!r}]).returncode)")
+        env = dict(os.environ, TRIO_DEPTH="1", PYTHONPATH=str(REPO))
+        out = subprocess.run(fake_runner(self, outer), env=env,
+                             input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        replies = [json.loads(line)["result"] for line in out.stdout.splitlines()]
+        self.assertEqual(replies, [{"tools": []}, {"tools": []}])
+
     def test_worker_found_only_by_ancestry_with_an_unusable_state_folder(self):
         state = self.tmp / "state-file"
         state.write_text("not a folder")

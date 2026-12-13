@@ -310,8 +310,13 @@ restriction on `delegate`.
   --permission-mode auto`, `codex --sandbox workspace-write`, `agy --mode
   auto`). Checking roles are read-only (`plan` / `read-only`). `trio` never
   passes a skip-all-permissions flag and v1 has no switch for it.
-- **Depth:** workers get `TRIO_DEPTH=1`, and a server with a runner among its
-  ancestors counts as a worker whatever its environment says. At that depth
+- **Depth:** Trio passes the caller's depth explicitly to each runner as
+  `TRIO_DEPTH`, keeping any higher inherited value, and the runner gives its
+  tool that depth plus one. Even if the tool drops the variable, trio reads
+  the nearest runner's initial depth from
+  `/proc` and takes the largest of that depth plus one, the runner ancestor
+  count and its own `TRIO_DEPTH`. Trio caps the result at one above the largest
+  allowed `max_depth`. At `max_depth` (default 1) or above,
   the MCP server lists no tools and refuses every call, and the `trio` command
   refuses to start or change runs.
 - **Cleanup:** When a job ends, trio also stops whatever the tool started that
@@ -379,12 +384,17 @@ restriction on `delegate`.
 /home/uday/Work/trio/
   trio                      launcher, linked to ~/.local/bin/trio
   triolib/config.py         defaults + ~/.config/trio/config.toml
+  triolib/paths.py          paths for config, state and job files
+  triolib/usage.py          token counts and arithmetic
   triolib/store.py          sqlite: runs, jobs, messages, usage
   triolib/adapters/{base,claude,codex,agy}.py
+  triolib/context.py        worker depth and runner identity checks
   triolib/runner.py         detached per-job process
   triolib/leftovers.py      stops processes still carrying a finished job's marker
   triolib/answer_format.py  requests, extracts and checks JSON answers
-  triolib/team.py           modes, spend levels, briefs, step engine, limits
+  triolib/team.py           modes, spend levels, briefs, limits
+  triolib/engine.py         steps through flows for `trio run`
+  triolib/display.py        cleans text for command output
   triolib/mcp_server.py     stdio MCP server and its tools
   triolib/cli.py            run / status / log / stop / cap / usage / mcp / setup / doctor
   triolib/setup.py          registers the server and skill in all three tools

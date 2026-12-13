@@ -7,16 +7,15 @@ and turns the results into text.
 """
 import json
 import math
-import os
 import sqlite3
 import sys
 
 from . import __version__
 from .config import DEFAULTS, TIERS, ConfigError, canonical_tool, load_config, parse_tokens, skills_for
-from .context import runner_ancestors, worker_context
+from .context import worker_context, worker_depth_and_job
 from .jobs import MAX_BRIEF_BYTES, Jobs, TrioError, usage_line
 from .paths import StateError, config_path
-from .runner import NOTES_MARKER, answer_without_notes, claimed_depth, short_error
+from .runner import NOTES_MARKER, answer_without_notes, short_error
 from .store import ACTIVE, MAX_ID, board_text
 from .team import role_sheet, seats
 
@@ -443,7 +442,7 @@ def serve(stdin=None, stdout=None) -> None:
     try:
         ctx = worker_context()
     except (StateError, OSError, sqlite3.Error):   # the run of a job is read from the store
-        depth = max(claimed_depth(os.environ), len(runner_ancestors()))
+        depth, _ = worker_depth_and_job()
         ctx = {"depth": depth, "run": None, "job": None, "caller": None}
     watch = _ConfigWatch(config_path(), ctx["depth"])
     try:

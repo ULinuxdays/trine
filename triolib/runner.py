@@ -179,9 +179,10 @@ def resolve_program(program: str) -> "str | None":
     return shutil.which(program, path=search)
 
 
-def spawn_runner(job_id: str, program: str = "") -> int:
+def spawn_runner(job_id: str, program: str = "", *, depth: int) -> int:
     command = runner_command(str(job_id), Path(__file__).resolve().parent.parent)
-    env = dict(os.environ, TRIO_PROGRAM=program)
+    depth = max(depth, claimed_depth(os.environ))
+    env = dict(os.environ, TRIO_PROGRAM=program, TRIO_DEPTH=str(depth))
     env.pop("TRIO_JOB", None)   # the parent must not reap this runner as a leftover
     env.pop("TRIO_OWN_PYTHONPATH", None)
     if "TRIO_HOME" in env:

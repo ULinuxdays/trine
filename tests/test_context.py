@@ -8,7 +8,10 @@ from pathlib import Path
 from helpers import TrioTestCase
 from lookalike import LookAlikes, fake_runner
 from triolib import context
+from triolib.cli import _refuse_workers
+from triolib.config import MAX_DEPTH
 from triolib.context import is_runner, runner_ancestors, worker_context
+from triolib.jobs import Jobs, TrioError
 from triolib.store import Store
 
 REPO = Path(__file__).resolve().parent.parent
@@ -84,7 +87,7 @@ class IsRunnerTests(TrioTestCase):
 
     def test_identity(self):
         look = LookAlikes(self)
-        pid = look("j4")
+        pid = look("j4", depth=0)
         self.assertTrue(is_runner(pid, "j4"))
         self.assertFalse(is_runner(pid, "j5"))
         other = look.start(["something", "j4"]).pid
@@ -95,7 +98,7 @@ class IsRunnerTests(TrioTestCase):
 
     def test_dead_lookalike_is_not_a_runner(self):
         look = LookAlikes(self)
-        pid = look("j4")
+        pid = look("j4", depth=0)
         look.kill_all()
         self.assertFalse(is_runner(pid, "j4"))
 
@@ -106,7 +109,7 @@ class IsRunnerTests(TrioTestCase):
         look = LookAlikes(self)
         misses = []
         for i in range(150):
-            pid = look(f"j{i}")
+            pid = look(f"j{i}", depth=0)
             if not is_runner(pid, f"j{i}"):
                 misses.append(i)
         look.kill_all()
@@ -190,19 +193,101 @@ class WorkerContextTests(TrioTestCase):
         self.assertEqual(json.loads(out.stdout),
                          {"depth": 1, "run": "r2", "job": "j1", "caller": None})
 
-    def depth_under_runner(self, trio_depth: str) -> int:
-        """worker_context()["depth"] in a child of a runner-like process, with TRIO_DEPTH set."""
+    def depth_under_runner(self, trio_depth, runner_depth=None):
+        """Set the runner's initial depth independently of the child's claim."""
         inner = ("from triolib.context import worker_context; "
                  "print(worker_context()['depth'])")
-        outer = ("import subprocess, sys; "
+        child = {} if trio_depth is None else {"TRIO_DEPTH": trio_depth}
+        outer = ("import os, subprocess, sys; "
+                 "os.environ.pop('TRIO_DEPTH', None); "
+                 f"os.environ.update({child!r}); "
                  f"sys.exit(subprocess.run([sys.executable, '-c', {inner!r}]).returncode)")
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRIO_")}
         env.update(TRIO_HOME=os.environ["TRIO_HOME"], PYTHONPATH=str(REPO),
-                   TRIO_DEPTH=trio_depth, TRIO_JOB="j1", TRIO_RUN="r1")
+                   TRIO_JOB="j1", TRIO_RUN="r1")
+        if runner_depth is not None:
+            env["TRIO_DEPTH"] = runner_depth
         out = subprocess.run(fake_runner(self, outer),
                              env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return int(out.stdout)
+
+    def test_stripped_environment_still_reaches_depth_limit(self):
+        self.write_config(top_toml="max_depth = 2")
+        depth = self.depth_under_runner(None, runner_depth="1")
+        self.assertEqual(depth, 2)
+        jobs = Jobs(depth=depth, spawn=LookAlikes(self))
+        self.addCleanup(jobs.store.close)
+        with self.assertRaisesRegex(TrioError, "depth 2"):
+            jobs.start("r1", "claude", "task")
+
+    def test_nearest_runner_sets_a_floor(self):
+        rp, rc = fake_proc({10: 20, 20: 30, 30: 1},
+                           {20: ["python3", "-m", "triolib.runner", "j7"],
+                            30: ["python3", "-m", "triolib.runner", "j2"]})
+
+        def environ(pid):
+            self.assertEqual(pid, 20)
+            return b"XTRIO_DEPTH=8\0TRIO_DEPTH=3\0OTHER=\xff\0"
+
+        for claim, expected in [("0", 4), ("-9", 4), ("12", MAX_DEPTH + 1)]:
+            with self.subTest(expected=expected):
+                env = {"TRIO_DEPTH": claim}
+                self.assertEqual(context.worker_depth_and_job(env, 10, rp, rc, environ),
+                                 (expected, "j7"))
+
+        huge = {"TRIO_DEPTH": "9" * 5000}
+        depth, _ = context.worker_depth_and_job(huge, 10, rp, rc, environ)
+        self.assertEqual(depth, 4)
+
+    def test_enormous_depth_gives_short_worker_refusals(self):
+        self.write_config(top_toml=f"max_depth = {MAX_DEPTH}")
+        huge = "9" * 4300
+        for source in ("runner", "process"):
+            with self.subTest(source=source):
+                rp, rc = fake_proc({10: 20 if source == "runner" else 1, 20: 1},
+                                   {20: ["python3", "-m", "triolib.runner", "j7"]})
+                env = {"TRIO_DEPTH": huge} if source == "process" else {}
+                depth, _ = context.worker_depth_and_job(
+                    env, 10, rp, rc, lambda pid: f"TRIO_DEPTH={huge}\0".encode())
+                self.assertEqual(depth, MAX_DEPTH + 1)
+                jobs = Jobs(depth=depth, spawn=LookAlikes(self))
+                self.addCleanup(jobs.store.close)
+                with self.assertRaisesRegex(TrioError, f"depth {depth}") as cli_error:
+                    _refuse_workers(depth, MAX_DEPTH)
+                with self.assertRaisesRegex(TrioError, f"depth {depth}") as job_error:
+                    jobs.start("r1", "claude", "task")
+                for error in (cli_error, job_error):
+                    self.assertLess(len(str(error.exception)), 120)
+
+    def test_runner_depth_increments_up_to_ceiling(self):
+        rp, rc = fake_proc({10: 20, 20: 1}, {20: ["python3", "-m", "triolib.runner", "j7"]})
+        for value in (0, 1, 2, MAX_DEPTH, MAX_DEPTH + 5):
+            with self.subTest(value=value):
+                depth, _ = context.worker_depth_and_job(
+                    {}, 10, rp, rc, lambda pid: f"TRIO_DEPTH={value}\0".encode())
+                self.assertEqual(depth, value + 1 if value <= MAX_DEPTH else MAX_DEPTH + 1)
+
+    def test_runner_count_is_capped(self):
+        parents = {pid: pid - 1 for pid in range(2, MAX_DEPTH + 5)}
+        rp, rc = fake_proc(parents, {pid: ["python3", "-m", "triolib.runner", f"j{pid}"]
+                                     for pid in parents})
+        depth, _ = context.worker_depth_and_job({}, max(parents), rp, rc, lambda pid: b"")
+        self.assertEqual(depth, MAX_DEPTH + 1)
+
+    def test_missing_or_invalid_runner_depth_preserves_count_and_claim(self):
+        rp, rc = fake_proc({10: 20, 20: 30, 30: 1},
+                           {20: ["python3", "-m", "triolib.runner", "j7"],
+                            30: ["python3", "-m", "triolib.runner", "j2"]})
+
+        def unreadable(pid):
+            raise PermissionError()
+
+        for reader in (unreadable, lambda pid: b"", lambda pid: b"TRIO_DEPTH=oops\0"):
+            for claim, expected in [("0", 2), ("5", 5)]:
+                env = {"TRIO_DEPTH": claim}
+                self.assertEqual(context.worker_depth_and_job(env, 10, rp, rc, reader),
+                                 (expected, "j7"))
 
     def test_environment_cannot_lower_depth_below_runner_ancestors(self):
         self.assertEqual(self.depth_under_runner("0"), 1)
