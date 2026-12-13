@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import TrioTestCase, damage_database
-from lookalike import LookAlikes
+from lookalike import LookAlikes, fake_runner
 from triolib import __version__
 from triolib.config import DEFAULTS, load_config
 from triolib.jobs import Jobs
@@ -856,7 +856,7 @@ class ServeTests(McpTestCase):
                  f"sys.exit(subprocess.run([sys.executable, '-c', {inner!r}]).returncode)")
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRIO_")}
         env.update(TRIO_HOME=str(state), PYTHONPATH=str(REPO))
-        out = subprocess.run([sys.executable, "-c", outer, "triolib.runner", "j1"], env=env,
+        out = subprocess.run(fake_runner(self, outer), env=env,
                              input="".join(json.dumps(m) + "\n" for m in msgs),
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)

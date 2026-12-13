@@ -5,7 +5,7 @@ trio lets three AI coding tools, Claude Code (`claude`), Codex (`codex`) and Ant
 level for how hard they work, and trio meters their tokens against a ceiling.
 
 It needs Linux, Python 3.11 or newer at `/usr/bin/python3` (standard library only), and the
-tools you put on a team, signed in.
+tools you put on a team, signed in. Jobs look up bare tool names only in absolute `PATH` entries.
 
 ## Install
 

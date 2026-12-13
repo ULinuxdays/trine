@@ -6,6 +6,7 @@ from unittest import mock
 
 from helpers import FAKES, TrioTestCase
 from lookalike import LookAlikes
+from triolib import paths, runner
 from triolib.adapters import get_adapter
 from triolib.config import load_config
 from triolib.jobs import (MAX_PROMPT_BYTES, BudgetReserved, Jobs, OverBudget, TrioError,
@@ -90,6 +91,15 @@ class StartTests(JobsTestCase):
                 self.jobs.start_run("pair", cwd=str(cwd))
             self.assertEqual(str(e.exception), f"no such folder {cwd}")
         self.assertEqual(self.store.list_runs(), [])
+
+    def test_relative_path_entries_cannot_supply_a_tool(self):
+        run = self.jobs.start_run("pair")
+        self.jobs.config["tools"]["claude"]["bin"] = "claude"
+        with mock.patch.dict(os.environ, PATH=":.:tests/fakes"):
+            with self.assertRaisesRegex(TrioError, "program 'claude' was not found"):
+                self.jobs.start_run("pair")
+            with self.assertRaisesRegex(TrioError, "program 'claude' was not found"):
+                self.jobs.start(run["id"], "claude", "task")
 
     def test_start_run_needs_every_program_on_the_team(self):
         self.config_file.write_text(self.config_file.read_text().replace(
@@ -564,6 +574,7 @@ class WaitTests(JobsTestCase):
         super().setUp()
         self.jobs.start_run("lead")
 
+    @mock.patch("triolib.jobs.ALIVE_SECONDS", 0)
     def test_cleanup_after_commit(self):
         for action in ("cancel", "sweep"):
             self.jobs.start("r1", "codex", "a")
@@ -577,6 +588,58 @@ class WaitTests(JobsTestCase):
                     self.jobs.status("r1")
                 kill.assert_called_once()
 
+    def test_fresh_heartbeat_expires_after_timeout_and_both_graces(self):
+        self.jobs.config["job_timeout_minutes"] = 2
+        self.jobs.start("r1", "codex", "a")
+        self.jobs.start("r1", "codex", "b")
+        now = time.time()
+        limit = 120 + runner.GRACE_SECONDS + runner.EXIT_GRACE_SECONDS
+        for job_id in ("j1", "j2"):
+            self.store.update_job(job_id, pid=999999999, status="running", started=now - limit)
+            paths.alive_path(job_id).touch()
+        with mock.patch("triolib.jobs.time.time", return_value=now):
+            self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "running")
+        with mock.patch("triolib.jobs.time.time", return_value=now + 1):
+            self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "failed")
+            self.assertEqual(self.jobs.cancel("j2")["status"], "cancelled")
+
+    def test_broken_logs_use_start_time_for_status_wait_and_cancel(self):
+        self.jobs.start("r1", "codex", "a")
+        self.jobs.start("r1", "codex", "b")
+        (self.home / "logs").touch()
+        start = time.time()
+        for job_id in ("j1", "j2"):
+            self.store.update_job(job_id, pid=999999999, status="running", started=start)
+        with mock.patch("triolib.jobs.time.time", return_value=start + 14):
+            self.jobs.status("r1")
+            self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "running")
+            self.assertEqual(self.jobs.cancel("j2")["status"], "running")
+        with mock.patch("triolib.jobs.time.time", return_value=start + 15):
+            self.assertEqual(self.jobs.cancel("j2")["status"], "cancelled")
+            self.jobs.status("r1")
+            self.assertEqual(self.store.get_job("j1")["status"], "failed")
+
+    def test_heartbeat_allows_only_two_seconds_of_clock_skew(self):
+        self.jobs.start("r1", "codex", "a")
+        now = int(time.time())
+        self.store.update_job("j1", pid=999999999, status="running", started=now - 20)
+        alive = paths.alive_path("j1")
+        alive.touch()
+        with mock.patch("triolib.jobs.time.time", return_value=now):
+            os.utime(alive, (now, now + 2))
+            self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "running")
+            os.utime(alive, (now, now + 3))
+            self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "failed")
+
+    def test_dead_runner_before_first_heartbeat_gets_startup_grace(self):
+        job = self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", pid=999999999)
+        with mock.patch("triolib.jobs.time.time", return_value=job["created"] + 14):
+            self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "queued")
+        with mock.patch("triolib.jobs.time.time", return_value=job["created"] + 15):
+            self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "failed")
+
+    @mock.patch("triolib.jobs.ALIVE_SECONDS", 0)
     def test_dead_runner_is_swept(self):
         self.jobs.start("r1", "codex", "a")
         self.jobs.start("r1", "codex", "b")
@@ -589,6 +652,7 @@ class WaitTests(JobsTestCase):
         self.assertIsNotNone(job["finished"])
         self.jobs.start("r1", "codex", "c")
 
+    @mock.patch("triolib.jobs.ALIVE_SECONDS", 0)
     def test_reused_pid_does_not_keep_job_alive(self):
         self.jobs.start("r1", "codex", "a")
         stranger = self.spawn.start(["not-a-runner", "j1"])
@@ -623,6 +687,7 @@ class WaitTests(JobsTestCase):
         with self.assertRaisesRegex(TrioError, "^no such job j9$"):
             self.jobs.wait(["j9"], timeout=0)
 
+    @mock.patch("triolib.jobs.ALIVE_SECONDS", 0)
     def test_status_sweeps_too(self):
         self.jobs.start("r1", "codex", "a")
         self.store.update_job("j1", pid=999999999)
@@ -645,6 +710,7 @@ class CancelTests(JobsTestCase):
         self.jobs.start("r1", "codex", "a")
         self.assertEqual(self.jobs.cancel("j1")["status"], "cancelled")
 
+    @mock.patch("triolib.jobs.ALIVE_SECONDS", 0)
     def test_without_live_runner(self):
         self.jobs.start("r1", "codex", "a")
         self.store.update_job("j1", status="running", pid=999999999)
@@ -652,6 +718,7 @@ class CancelTests(JobsTestCase):
         self.assertEqual(job["status"], "cancelled")
         self.assertIsNotNone(job["finished"])
 
+    @mock.patch("triolib.jobs.ALIVE_SECONDS", 0)
     def test_never_signals_a_stranger(self):
         self.jobs.start("r1", "codex", "a")
         stranger = self.spawn.start(["not-a-runner"])

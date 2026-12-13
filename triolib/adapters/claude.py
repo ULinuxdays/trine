@@ -1,4 +1,5 @@
 import json
+from types import MappingProxyType
 
 from triolib.config import MAX_TOKENS
 from triolib.usage import Usage
@@ -15,7 +16,7 @@ def _usage(u: dict) -> Usage:
 class ClaudeAdapter(Adapter):
     name = "claude"
     top_tier = "max"
-    env = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+    env = MappingProxyType({"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"})
     cumulative = False
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":
@@ -68,9 +69,11 @@ class ClaudeAdapter(Adapter):
                 text = ""
             state.scratch["result_has_text"] = bool(text)
             subtype = event.get("subtype")
-            state.error = None
             if event.get("is_error") or (isinstance(subtype, str) and subtype.startswith("error")):
                 state.error = text or str(subtype or "claude reported an error")
+                text = ""
+            elif text:
+                state.error = None
             if not text and "answer" in state.scratch:
                 state.text = state.scratch["answer"]
                 return   # keep the last answer and its session and structured output

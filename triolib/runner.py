@@ -1,6 +1,6 @@
 """One delegated job: start the tool headless, meter it, enforce its limits, record the result.
 
-`run_job` is the body and is safe to call in-process. `python3 -m triolib.runner <job_id>`
+`run_job` is the body and is safe to call in-process. An isolated interpreter
 is the detached process `spawn_runner` starts; it turns SIGTERM, SIGHUP, SIGINT and SIGQUIT
 into a cancel request, and its tool gets SIGTERM if the runner itself dies.
 """
@@ -9,6 +9,7 @@ import math
 import os
 import re
 import selectors
+import shutil
 import signal
 import string
 import subprocess
@@ -35,6 +36,7 @@ NOTES_MARKER = "NOTES FOR TEAMMATES:"
 GRACE_SECONDS = 5.0   # SIGTERM to SIGKILL when stopping a tool
 EXIT_GRACE_SECONDS = 10.0   # after its final event, how long the tool has to exit by itself
 TICK_SECONDS = 0.05   # how often limits are checked while the tool is quiet
+MAX_LINE_BYTES = 16 * 1024 * 1024
 DRAIN_SECONDS = 1.0   # after the tool exits, how long to keep reading output still in the pipe
 SETTLED_CHECK_SECONDS = 1.0   # how often the runner re-reads its own row while the tool runs
 ASK_AGAIN = ("Your last tool call was refused ({actions}): a headless job cannot be asked to "
@@ -142,7 +144,13 @@ def pid_alive(pid: int) -> bool:
     return stat.rsplit(")", 1)[-1].split()[0] not in ("Z", "X")
 
 
-OWN_PYTHONPATH = "TRIO_OWN_PYTHONPATH"   # the person's PYTHONPATH (JSON; null when unset)
+RUNNER_MODULE = "triolib.runner"
+BOOTSTRAP = ("import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); "
+             "sys.argv.pop(0); runpy.run_module(sys.argv[0], run_name='__main__')")
+
+
+def runner_command(job_id: str, package_parent: Path) -> list[str]:
+    return [sys.executable, "-I", "-c", BOOTSTRAP, str(package_parent), RUNNER_MODULE, job_id]
 
 
 def claimed_depth(environ) -> int:
@@ -158,24 +166,31 @@ def timeout_reason(minutes) -> str:
     return f"no answer within {shown} minutes"
 
 
-def spawn_runner(job_id: str) -> int:
-    env = dict(os.environ)
-    package_parent = str(Path(__file__).resolve().parent.parent)
-    env[OWN_PYTHONPATH] = json.dumps(env.get("PYTHONPATH"))
-    env["PYTHONPATH"] = package_parent   # trio's own processes ignore the person's value
-    # -P: never import from the folder the runner is started in, which a worker may write to.
-    proc = subprocess.Popen([sys.executable, "-P", "-m", "triolib.runner", str(job_id)],
+def resolve_program(program: str) -> "str | None":
+    if os.path.dirname(program):
+        return shutil.which(os.path.abspath(program))
+    # A relative entry would be searched from the tool's writable working folder.
+    search = os.pathsep.join(d for d in os.get_exec_path() if os.path.isabs(d))
+    return shutil.which(program, path=search)
+
+
+def spawn_runner(job_id: str, program: str = "") -> int:
+    command = runner_command(str(job_id), Path(__file__).resolve().parent.parent)
+    env = dict(os.environ, TRIO_PROGRAM=program)
+    if "TRIO_HOME" in env:
+        env["TRIO_HOME"] = str(paths.state_home())
+    proc = subprocess.Popen(command, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+                            stderr=subprocess.DEVNULL, start_new_session=True)
     threading.Thread(target=proc.wait, daemon=True).start()   # reap: no zombie in the caller
     # Do not hand out the pid until it is identifiable as this job's runner: a caller that
     # checks it at once would otherwise see an empty command line and think it dead.
     from . import context   # function-level: context imports this module
-    context.wait_for_cmdline(proc.pid, [context.RUNNER_MODULE, str(job_id)])
+    context.wait_for_cmdline(proc.pid, [RUNNER_MODULE, str(job_id)])
     return proc.pid
 
 
-def run_job(job_id: str, cancel: "threading.Event | None" = None) -> str:
+def run_job(job_id: str, cancel: "threading.Event | None" = None, program: str = "") -> str:
     """Run one job to a terminal status and return it. Setting `cancel` stops the tool."""
     store = Store()
     try:
@@ -187,7 +202,9 @@ def run_job(job_id: str, cancel: "threading.Event | None" = None) -> str:
                 return job["status"]   # already running or ended: never revive it
             store.update_job(job["id"], status="running", pid=os.getpid(), started=time.time())
         try:
-            return _Job(store, job, cancel or threading.Event()).run()
+            worker = _Job(store, job, cancel or threading.Event(), program)
+            worker.alive.touch()
+            return worker.run()
         except Exception as e:
             try:
                 kill_leftovers(job["id"], store.path.parent.resolve())
@@ -200,6 +217,8 @@ def run_job(job_id: str, cancel: "threading.Event | None" = None) -> str:
                 store.update_job(job["id"], status="failed", error=f"runner error: {e}",
                                  finished=time.time())
             return "failed"
+        finally:
+            paths.clear_runner_files(job["id"])
     finally:
         store.close()
 
@@ -209,7 +228,8 @@ class _NotStarted(Exception):
 
 
 class _Job:
-    def __init__(self, store: Store, job: dict, cancel: threading.Event):
+    def __init__(self, store: Store, job: dict, cancel: threading.Event, program: str = ""):
+        self.bin = program
         self.store, self.job, self.cancel = store, job, cancel
         self.id, self.tool = job["id"], job["tool"]
         self.adapter = get_adapter(self.tool)
@@ -221,6 +241,8 @@ class _Job:
         self.saved_total = None   # the session total last written with the usage
         self.saved_session = None   # the session id written with it
         self.reported = False   # whether any turn's tool reported usage, even all zeros
+        self.alive = paths.alive_path(self.id)
+        self.cancel_file = paths.cancel_path(self.id)
         self.next_check = 0.0   # when to re-read the job's own row next (monotonic)
         self.settled = None   # the end state something else gave the job while it ran
         if self.adapter.cumulative and job["parent"]:
@@ -237,7 +259,8 @@ class _Job:
         self.deadline = time.monotonic() + cfg["job_timeout_minutes"] * 60
         run = self.store.get_run(self.job["run_id"])
         self.cwd = run["cwd"]
-        self.bin = tool_cfg["bin"]
+        if not os.path.isabs(self.bin):
+            self.bin = resolve_program(tool_cfg["bin"])
 
         spec = JobSpec(prompt=self.job["prompt"], tier=self.job["tier"],
                        read_only=self.job["read_only"], session_id=self.job["session_id"],
@@ -249,10 +272,22 @@ class _Job:
             schema_file.write_text(json.dumps(spec.schema))
             spec.schema_file = str(schema_file)
 
-        self.env = tool_environment({**os.environ, **self.adapter.env},
-                                    TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
-                                    TRIO_HOME=str(self.store.path.parent.resolve()),
-                                    TRIO_DEPTH=str(claimed_depth(os.environ) + 1))
+        self.env = dict({**os.environ, **self.adapter.env},
+                        TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
+                        TRIO_HOME=str(self.store.path.parent.resolve()),
+                        TRIO_DEPTH=str(claimed_depth(os.environ) + 1))
+        self.env.pop("TRIO_PROGRAM", None)
+        saved = self.env.pop("TRIO_OWN_PYTHONPATH", None)
+        if saved is not None:
+            # Older launchers put trio on PYTHONPATH and saved the original as JSON.
+            if saved == "null" or saved.startswith('"'):
+                saved = json.loads(saved)
+            if saved:
+                self.env["PYTHONPATH"] = saved
+            else:
+                self.env.pop("PYTHONPATH", None)
+        if not self.bin:
+            return self.finish("failed", f"cannot run '{tool_cfg['bin']}': not found", ran=False)
         self.err_file = paths.err_path(self.id)
         prctl = _load_prctl()
         self.preexec = _die_with(os.getpid(), prctl) if prctl else None
@@ -331,7 +366,8 @@ class _Job:
         a detached grandchild may hold stdout open long after the tool itself is gone.
         """
         fd = proc.stdout.fileno()
-        pending, eof, exited, answered = b"", False, None, None
+        eof, exited, answered = False, None, None
+        pending, size = [], 0
         with selectors.DefaultSelector() as sel, open(paths.log_path(self.id), "a") as log:
             sel.register(fd, selectors.EVENT_READ)
             while True:
@@ -360,14 +396,27 @@ class _Job:
                     eof = True
                     sel.unregister(fd)
                     continue
-                *lines, pending = (pending + chunk).split(b"\n")
-                for line in lines:
-                    previous = self.state.result_count
-                    self.take(line, log)
-                    if not self.state.finished or self.state.result_count != previous:
-                        answered = None
+                parts = chunk.split(b"\n")
+                for i, part in enumerate(parts):
+                    if size <= MAX_LINE_BYTES:
+                        size += len(part)
+                        if size > MAX_LINE_BYTES:
+                            pending.clear()
+                            log.write("trio: skipped oversized output line\n")
+                            log.flush()
+                        elif part:
+                            pending.append(part)
+                    if i == len(parts) - 1:
+                        break   # no newline yet, keep buffering or discarding
+                    if size <= MAX_LINE_BYTES:
+                        previous = self.state.result_count
+                        self.take(b"".join(pending), log)
+                        if not self.state.finished or self.state.result_count != previous:
+                            answered = None
+                    pending.clear()
+                    size = 0
             if pending:
-                self.take(pending, log)
+                self.take(b"".join(pending), log)
         return None
 
     def take(self, raw: bytes, log) -> None:
@@ -390,13 +439,15 @@ class _Job:
         return None
 
     def settled_elsewhere(self) -> bool:
-        """Whether something else (a sweep, `trio stop`) has ended the job; checked about
-        once every SETTLED_CHECK_SECONDS."""
+        """Refresh the heartbeat and check for settlement or a remote stop request."""
         if self.settled is None and time.monotonic() >= self.next_check:
             self.next_check = time.monotonic() + SETTLED_CHECK_SECONDS
+            self.alive.touch()
             status = self.store.get_job(self.id)["status"]
             if status != "running":
                 self.settled = status
+            elif self.cancel_file.exists():
+                self.settled = "cancelled"
         return self.settled is not None
 
     def over_cap(self) -> bool:
@@ -495,18 +546,6 @@ class _Job:
         return status
 
 
-def tool_environment(environ, **extra) -> dict:
-    """The tool's environment: the person's own, without the module path trio added for itself."""
-    env = dict(environ, **extra)
-    if OWN_PYTHONPATH in env:
-        own = json.loads(env.pop(OWN_PYTHONPATH))
-        if own is None:
-            env.pop("PYTHONPATH", None)
-        else:
-            env["PYTHONPATH"] = own
-    return env
-
-
 def stop_tool(proc: subprocess.Popen) -> None:
     """SIGTERM the tool's process group, then SIGKILL the group, then reap the tool.
 
@@ -548,7 +587,7 @@ def main(argv: "list[str] | None" = None) -> int:
     for sig in STOP_SIGNALS:   # each ends the job as a cancel: tool stopped, job `cancelled`
         signal.signal(sig, lambda signum, frame: cancel.set())
     try:
-        run_job(argv[0], cancel)
+        run_job(argv[0], cancel, os.environ.get("TRIO_PROGRAM", ""))
     except LookupError as e:
         print(f"trio runner: {e.args[0]}", file=sys.stderr)
         return 1

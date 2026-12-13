@@ -822,7 +822,8 @@ class InspectTests(CliTestCase):
         store = self.store()
         store.create_run(cwd=str(self.work), task="t")
         store.create_job(run_id="r1", tool="codex", role="worker", tier="low",
-                         status="running", pid=os.getpid())
+                         status="running", pid=os.getpid(),
+                         started=time.time() - 60)   # past the startup grace of a new job
         self.assertEqual(self.ok("log", "j1").splitlines()[0],
                          "job j1 failed: runner exited unexpectedly")
         self.assertEqual(store.get_job("j1")["status"], "failed")

@@ -10,7 +10,8 @@ class StateError(Exception):
 
 
 def state_home() -> Path:
-    return Path(os.environ.get("TRIO_HOME") or Path.home() / ".local" / "state" / "trio")
+    home = os.environ.get("TRIO_HOME") or Path.home() / ".local" / "state" / "trio"
+    return Path(home).absolute()
 
 
 def state_dir() -> Path:
@@ -50,3 +51,19 @@ def err_path(job_id) -> Path:
 
 def schema_path(job_id) -> Path:
     return _job_file(job_id, ".schema.json")
+
+
+def alive_path(job_id) -> Path:
+    return _job_file(job_id, ".alive")
+
+
+def cancel_path(job_id) -> Path:
+    return _job_file(job_id, ".cancel")
+
+
+def clear_runner_files(job_id) -> None:
+    for path in (alive_path, cancel_path):
+        try:
+            path(job_id).unlink(missing_ok=True)
+        except (OSError, StateError):
+            pass   # a broken logs folder must not mask the job's outcome

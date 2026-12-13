@@ -1,21 +1,21 @@
 """The one gate through which jobs are started, replied to, waited on, cancelled or counted."""
 import datetime
 import os
-import shutil
 import signal
 import time
 
-from . import team
+from . import paths, team
 from .adapters import get_adapter
 from .config import TIERS, TOOLS, canonical_tool, fmt_tokens, load_config, parse_tokens
 from .context import is_runner
 from .leftovers import kill_leftovers
-from .runner import spawn_runner
+from .runner import EXIT_GRACE_SECONDS, GRACE_SECONDS, resolve_program, spawn_runner
 from .store import ACTIVE, TERMINAL, Store
 from .team import MAX_BRIEF_BYTES
 from .usage import Usage
 
 MAX_PROMPT_BYTES = 100_000   # the task text
+ALIVE_SECONDS = 15.0
 BOARD_LINES = 20
 STATUS_TASK_LIMIT = 200
 ROLES = ("manager", "checker", "worker")
@@ -80,6 +80,7 @@ class Jobs:
     def __init__(self, store=None, config=None, spawn=spawn_runner, depth=0):
         self.store = store or Store()
         self.config = config or load_config()
+        self.programs = {}
         self.spawn = spawn
         self.depth = depth
 
@@ -136,12 +137,19 @@ class Jobs:
                                  workers=workers, cap=cap)
         cwd = _work_folder(cwd)
         for tool in team.seats(fields["flow"], fields["manager"], fields["workers"]):
-            program = self.config["tools"][tool]["bin"]
-            if shutil.which(program) is None:
-                raise TrioError(f"{tool} is on this team but its program '{program}' was not "
-                                "found; install it or choose the team with --manager / --workers")
+            self._program(tool)
         self._check_day()
         return self.store.create_run(cwd=cwd, task=task, **fields)
+
+    def _program(self, tool: str) -> str:
+        program = self.config["tools"][tool]["bin"]
+        if program not in self.programs:
+            path = resolve_program(program)
+            if path is None:
+                raise TrioError(f"{tool} is on this team but its program '{program}' was not "
+                                "found; install it or choose the team with --manager / --workers")
+            self.programs[program] = path
+        return self.programs[program]
 
     def stop_run(self, run_id) -> dict:
         run_id = self._get_run(run_id)["id"]   # from here on the stored id, never the caller's
@@ -251,9 +259,10 @@ class Jobs:
                 raise TrioError(f"the brief for this job would be {size} bytes "
                                 f"(limit {MAX_BRIEF_BYTES} bytes). "
                                 "Move task details into a file and point to it.")
+            program = self._program(built["tool"])
             job = self.store.create_job(run_id=run["id"], cap=cap, status="queued", **built)
         try:
-            pid = self.spawn(job["id"])
+            pid = self.spawn(job["id"], program)
         except OSError as e:
             self.store.update_job(job["id"], status="failed", finished=time.time(),
                                   error=f"cannot start runner: {e.strerror or e}")
@@ -309,6 +318,18 @@ class Jobs:
                 pause = min(pause, left)
             time.sleep(pause)
 
+    def _recent_heartbeat(self, job: dict) -> bool:
+        now = time.time()
+        start = job["started"] if job["started"] is not None else job["created"]
+        limit = self.config["job_timeout_minutes"] * 60 + GRACE_SECONDS + EXIT_GRACE_SECONDS
+        if now - start > limit:
+            return False   # even a leftover tool could keep touching the file
+        try:
+            last = paths.alive_path(job["id"]).stat().st_mtime
+        except (OSError, paths.StateError):
+            last = start
+        return -2 <= now - last < ALIVE_SECONDS
+
     def cancel(self, job_id) -> dict:
         job_id = self._get_job(job_id)["id"]   # the runner's command line holds the stored id
         with self.store.transaction():   # a runner cannot claim the job meanwhile
@@ -316,10 +337,19 @@ class Jobs:
             if job["status"] in TERMINAL:
                 return job
             cleanup = job["status"] == "queued" or not is_runner(job["pid"], job_id)
+            if cleanup and job["status"] == "running" and self._recent_heartbeat(job):
+                # The pid may belong to a stranger in this namespace. Let the runner
+                # stop its own tool and book the usage before settling the job.
+                try:
+                    paths.cancel_path(job_id).touch()
+                except (OSError, paths.StateError):
+                    pass   # no writable logs folder, keep the startup grace
+                return job
             if cleanup:
                 # A queued job's runner sees the change and never claims it.
                 self.store.update_job(job_id, status="cancelled", finished=time.time())
         if cleanup:
+            paths.clear_runner_files(job_id)
             kill_leftovers(job_id, self.store.path.parent.resolve())
             return self.store.get_job(job_id)
         try:
@@ -339,8 +369,11 @@ class Jobs:
                 fresh = self.store.get_job(job["id"])
                 if fresh["status"] not in ACTIVE or fresh["pid"] != job["pid"]:
                     continue
+                if self._recent_heartbeat(fresh):
+                    continue
                 self.store.update_job(job["id"], status="failed", finished=time.time(),
                                       error="runner exited unexpectedly")
+            paths.clear_runner_files(job["id"])
             kill_leftovers(job["id"], self.store.path.parent.resolve())
 
     # -- status

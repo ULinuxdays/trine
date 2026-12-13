@@ -316,10 +316,24 @@ restriction on `delegate`.
   it misses processes started with a cleaned environment.
 - **Waiting:** `delegate` returns at once with a job id and `wait` blocks for a
   bounded time, so no tool's MCP timeout is hit.
-- **Module path:** trio's command and MCP server run in Python's isolated mode
-  (`-I`), and the runner runs with `-P` and only trio's own folder on its path,
+- **Module path:** trio's command, MCP server and runner run in Python's isolated mode
+  (`-I`) and add only trio's own folder to the module path,
   so nothing in the working folder or in `PYTHONPATH` can be imported by trio.
   The tools still get the person's own `PYTHONPATH`.
+- **Tool paths:** Jobs resolve bare tool names using only absolute `PATH` entries.
+  A configured path with a folder is relative to where trio started unless
+  already absolute. The runner starts the checked absolute path.
+- **Runner liveness:** The runner touches `logs/<job>.alive` before starting the
+  tool and about once a second until the job ends. If the runner is missing
+  from `/proc`, allow 15 seconds from the last heartbeat or job start before
+  declaring it gone. Ignore heartbeats more than two seconds in the future
+  or after the job's time limit plus the stop and exit grace periods.
+  A stop request for a live runner hidden from `/proc` goes through
+  `logs/<job>.cancel`. Both files are removed at the end.
+  If the runner has just died, `cancel` can leave the job showing `running`
+  for up to about 15 seconds before the next sweep marks it `failed`.
+- **Output:** The runner skips lines longer than 16 MiB and logs one warning
+  for each skipped line.
 
 ### Limits to know up front
 

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from helpers import TrioTestCase
-from lookalike import LookAlikes
+from lookalike import LookAlikes, fake_runner
 from triolib import context
 from triolib.context import is_runner, runner_ancestors, worker_context
 from triolib.store import Store
@@ -31,14 +31,14 @@ def fake_proc(parents: dict, cmdlines: dict):
 class RunnerAncestorsTests(TrioTestCase):
     def test_finds_runner_in_chain(self):
         rp, rc = fake_proc({10: 20, 20: 30, 30: 1},
-                           {10: ["bash"], 20: ["python3", "-m", "triolib.runner", "j7"],
+                           {10: ["bash"], 20: ["python3", "-P", "-m", "triolib.runner", "j7"],
                             30: ["sshd"]})
         self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), ["j7"])
 
     def test_nearest_first(self):
         rp, rc = fake_proc({10: 20, 20: 30, 30: 1},
-                           {20: ["python3", "-m", "triolib.runner", "j7"],
-                            30: ["python3", "-m", "triolib.runner", "j2"]})
+                           {20: ["python3", "-P", "-m", "triolib.runner", "j7"],
+                            30: ["python3", "-P", "-m", "triolib.runner", "j2"]})
         self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), ["j7", "j2"])
 
     def test_none(self):
@@ -52,7 +52,7 @@ class RunnerAncestorsTests(TrioTestCase):
 
     def test_stops_on_cycle(self):
         rp, rc = fake_proc({10: 20, 20: 30, 30: 20},
-                           {20: ["python3", "-m", "triolib.runner", "j1"], 30: ["x"]})
+                           {20: ["python3", "-P", "-m", "triolib.runner", "j1"], 30: ["x"]})
         self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), ["j1"])
 
     def test_default_readers_on_this_process(self):
@@ -67,6 +67,21 @@ class RunnerAncestorsTests(TrioTestCase):
 
 
 class IsRunnerTests(TrioTestCase):
+    def test_runner_requires_the_runner_command(self):
+        old = ["python3", "-P", "-m", "triolib.runner", "j7"]
+        for flags in (["-m"], ["-P", "-m"], ["-I", "-c", context.BOOTSTRAP, "/pkg"]):
+            cmd = ["/bin/custom", *flags, "triolib.runner", "j7"]
+            with self.subTest(cmd=cmd):
+                self.assertEqual(context.runner_job(cmd), "j7")
+                rp, rc = fake_proc({10: 20, 20: 1}, {20: cmd})
+                self.assertEqual(runner_ancestors(10, read_ppid=rp, read_cmdline=rc), ["j7"])
+        for cmd in [old + ["extra"], old[:-1] + ["other"], old[2:],
+                    ["python3", "-m", "other", "j7"],
+                    ["python3", "-I", "-c", context.BOOTSTRAP, "pkg", "triolib.runner", "j7"],
+                    ["python3", "-I", "-c", "pass", "/pkg", "triolib.runner", "j7"]]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(context.runner_job(cmd))
+
     def test_identity(self):
         look = LookAlikes(self)
         pid = look("j4")
@@ -169,7 +184,7 @@ class WorkerContextTests(TrioTestCase):
                  f"sys.exit(subprocess.run([sys.executable, '-c', {inner!r}]).returncode)")
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRIO_")}
         env.update(TRIO_HOME=os.environ["TRIO_HOME"], PYTHONPATH=str(REPO))
-        out = subprocess.run([sys.executable, "-c", outer, "triolib.runner", "j1"],
+        out = subprocess.run(fake_runner(self, outer),
                              env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout),
@@ -184,7 +199,7 @@ class WorkerContextTests(TrioTestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRIO_")}
         env.update(TRIO_HOME=os.environ["TRIO_HOME"], PYTHONPATH=str(REPO),
                    TRIO_DEPTH=trio_depth, TRIO_JOB="j1", TRIO_RUN="r1")
-        out = subprocess.run([sys.executable, "-c", outer, "triolib.runner", "j1"],
+        out = subprocess.run(fake_runner(self, outer),
                              env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return int(out.stdout)

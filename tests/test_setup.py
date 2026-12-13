@@ -898,6 +898,9 @@ class DesignDocTests(SetupTestCase):
     def test_lines_of_this_wave(self):
         text = (REPO / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
         flat = " ".join(text.split())
+        self.assertIn(
+            "If the runner has just died, `cancel` can leave the job showing `running` for "
+            "up to about 15 seconds before the next sweep marks it `failed`.", flat)
         self.assertNotIn("makes the second job refuse", flat)
         self.assertIn(
             "Each level also says whether jobs may use the tool's skills and slash commands "
@@ -912,8 +915,8 @@ class DesignDocTests(SetupTestCase):
                 "- Ceiling: `--cap 1` stops the first job over its cap with a clear message. From "
                 "inside a tool, `trio cap <run> 100000` lets the manager go on; a `trio run` is "
                 "started again with a higher `--cap`.",
-                "- **Module path:** trio's command and MCP server run in Python's isolated mode "
-                "(`-I`), and the runner runs with `-P` and only trio's own folder on its path, "
+                "- **Module path:** trio's command, MCP server and runner run in Python's isolated mode "
+                "(`-I`) and add only trio's own folder to the module path, "
                 "so nothing in the working folder or in `PYTHONPATH` can be imported by trio. "
                 "The tools still get the person's own `PYTHONPATH`.",
                 "A `trio run` that stops at its ceiling cannot be continued",

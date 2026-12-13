@@ -1,13 +1,13 @@
 """Am I running inside a trio worker, and how deep? Plus the runner identity check."""
 import os
+import re
 import time
 from pathlib import Path
 
 from .config import ConfigError, canonical_tool
-from .runner import claimed_depth, pid_alive
+from .runner import BOOTSTRAP, RUNNER_MODULE, claimed_depth, pid_alive
 from .store import Store
 
-RUNNER_MODULE = "triolib.runner"
 _MAX_HOPS = 4096   # a process tree is never this deep; guards against odd /proc data
 _CMDLINE_POLL_SECONDS = 0.005
 
@@ -29,10 +29,15 @@ def read_cmdline(pid: int) -> list[str]:
 
 def runner_job(cmdline: list[str]) -> "str | None":
     """The job id a runner command line was started for, or None if it is not a runner's."""
-    if RUNNER_MODULE in cmdline:
-        i = cmdline.index(RUNNER_MODULE)
-        if i + 1 < len(cmdline):
-            return cmdline[i + 1]
+    if len(cmdline) not in (4, 5, 7) or cmdline[-2] != RUNNER_MODULE:
+        return None
+    if not re.fullmatch(r"j[0-9]+", cmdline[-1]):
+        return None
+    args = cmdline[1:-2]
+    if args in (["-m"], ["-P", "-m"]):
+        return cmdline[-1]
+    if len(args) == 4 and args[:3] == ["-I", "-c", BOOTSTRAP] and os.path.isabs(args[3]):
+        return cmdline[-1]
     return None
 
 

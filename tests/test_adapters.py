@@ -31,6 +31,16 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             get_adapter("codex").env["TEST"] = "value"
 
+    def test_claude_empty_success_cannot_restore_error(self):
+        state = feed("claude", {"type": "result", "is_error": True, "result": "boom"},
+                     {"type": "system", "subtype": "init"}, {"type": "result", "result": ""})
+        self.assertEqual(state.error, "boom")
+        self.assertEqual(state.text, "")
+
+    def test_claude_env_is_read_only(self):
+        with self.assertRaises(TypeError):
+            get_adapter("claude").env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
+
     def test_claude_stream(self):
         s = parse("claude", "claude-stream")
         self.assertEqual(s.text, "ok")
@@ -67,7 +77,7 @@ class FixtureTests(unittest.TestCase):
         state = feed("claude", first, message)
         self.assertFalse(state.finished)
         self.assertEqual(state.usage, Usage(55))
-        self.assertEqual(state.text, "progress")
+        self.assertEqual((state.text, state.error), ("", "progress"))
         last = {"type": "result", "session_id": "b", "result": "done",
                 "usage": {"input_tokens": 20, "output_tokens": 10}}
         state = feed("claude", first, message, last, {"type": "result", "result": "",

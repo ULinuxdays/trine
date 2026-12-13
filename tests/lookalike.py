@@ -5,10 +5,22 @@ sweep may signal a recorded runner, and that would hit the test process itself.
 """
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
+from triolib.runner import runner_command
 from triolib.context import wait_for_cmdline
 
 _SLEEP = "import time; time.sleep(60)"
+
+
+def fake_runner(testcase, code, job_id="j1"):
+    root = Path(testcase.enterContext(tempfile.TemporaryDirectory()))
+    package = root / "triolib"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "runner.py").write_text(code)
+    return runner_command(job_id, root)
 
 
 class LookAlikes:
@@ -19,17 +31,21 @@ class LookAlikes:
     def __init__(self, testcase):
         self.calls: list[str] = []
         self.procs: list[subprocess.Popen] = []
+        self.command = fake_runner(testcase, _SLEEP)
         testcase.addCleanup(self.kill_all)
 
-    def __call__(self, job_id: str) -> int:
+    def __call__(self, job_id: str, program: str = "") -> int:
         self.calls.append(job_id)
-        return self.start(["triolib.runner", str(job_id)]).pid
+        return self._start(self.command[:-1] + [str(job_id)]).pid
 
     def start(self, args: list[str]) -> subprocess.Popen:
         """A sleeper with extra command-line arguments (any, not only runner-like).
 
         Returned only once its command line shows `args`, as spawn_runner does."""
-        proc = subprocess.Popen([sys.executable, "-c", _SLEEP, *args],
+        return self._start([sys.executable, "-c", _SLEEP, *args])
+
+    def _start(self, args):
+        proc = subprocess.Popen(args,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
         self.procs.append(proc)

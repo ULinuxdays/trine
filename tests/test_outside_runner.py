@@ -12,6 +12,7 @@ from unittest import mock
 
 import outside_runner
 from helpers import ROOT, TrioTestCase
+from lookalike import fake_runner
 
 # Starts its arguments as a child under a process whose command line holds
 # `triolib.runner j999`, as a trio job's tool is; writes the child's pid to
@@ -19,7 +20,7 @@ from helpers import ROOT, TrioTestCase
 # that signal) and exits with it.
 _FAKE_RUNNER = ("import signal,subprocess,sys; "
                 "signal.signal(signal.SIGINT, lambda *a: None); "
-                "child = subprocess.Popen(sys.argv[3:]); "
+                "child = subprocess.Popen({command!r}); "
                 "open('original.pid', 'w').write(str(child.pid)); "
                 "rc = child.wait(); print(rc); sys.exit(rc)")
 # The same, made a child subreaper: an orphan below it is re-parented to it, so a
@@ -80,8 +81,10 @@ class OutsideRunnerTest(TrioTestCase):
 
     def start(self, argv, runner=True, subreaper=False, stdin=subprocess.DEVNULL):
         if runner:
-            argv = [sys.executable, "-c", (_SUBREAPER if subreaper else "") + _FAKE_RUNNER,
-                    "triolib.runner", "j999", *argv]
+            # The command is embedded in the runner's code, so that its own command
+            # line is exactly a runner's: nothing follows the job id.
+            code = (_SUBREAPER if subreaper else "") + _FAKE_RUNNER.format(command=argv)
+            argv = fake_runner(self, code, "j999")
         env = dict(os.environ,
                    PYTHONPATH=os.pathsep.join([str(ROOT.parent), str(ROOT)]))
         proc = subprocess.Popen(

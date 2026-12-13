@@ -206,6 +206,15 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(call["env"]["TRIO_DEPTH"], "1")
         self.assertEqual(call["env"]["TRIO_HOME"], str(self.home))
 
+    def test_relative_state_home_gives_codex_an_absolute_schema(self):
+        os.environ["TRIO_HOME"] = os.path.relpath(self.home)
+        j = self.job(tool="codex", schema={"type": "object"})
+        self.assertEqual(run_job(j), "done")
+        args = json.loads(self.fake_log.read_text())["argv"]
+        schema = Path(args[args.index("--output-schema") + 1])
+        self.assertTrue(schema.is_absolute())
+        self.assertEqual(json.loads((self.work / schema).read_text()), {"type": "object"})
+
     def test_default_state_folder_is_in_the_tool_environment(self):
         with mock.patch.dict(os.environ), \
                 mock.patch.object(paths, "state_home", return_value=self.home):
@@ -394,9 +403,10 @@ class RunJobTests(RunnerTestCase):
         self.store.update_run("r1", status="active", parallel=5)
         first = self.job(tool="codex", status="done", session_id=CODEX_SESSION,
                          session_total=before)
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
         dead = jobs.reply(first, "go on")["id"]   # its runner is gone: the sweep fails it
-        self.assertEqual(jobs.wait([dead], timeout=0)[0]["status"], "failed")
+        with mock.patch("triolib.jobs.ALIVE_SECONDS", 0):
+            self.assertEqual(jobs.wait([dead], timeout=0)[0]["status"], "failed")
         errored = jobs.reply(first, "go on")["id"]   # ends as `runner error`
         self.store.update_job(errored, status="failed", error="runner error: boom")
         child = jobs.reply(first, "and on")
@@ -410,7 +420,7 @@ class RunJobTests(RunnerTestCase):
                               manager_tier="low")
         self.replies({"match": "first", "text": "the port is\u0000 8080\n"
                                                 "NOTES FOR TEAMMATES:\nuse port\u0000 8080"})
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
         first = jobs.start("r1", "claude", "first")["id"]
         self.assertEqual(run_job(first), "done")
         self.assertIn("\x00", self.get(first)["result"])   # the answer itself is kept as it came
@@ -422,7 +432,7 @@ class RunJobTests(RunnerTestCase):
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
         self.replies({"text": "done\nNOTES FOR TEAMMATES:\nsee the log"})   # 100 + 10 a turn
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
         first = jobs.start("r1", "codex", "first")["id"]
         self.assertEqual(run_job(first), "done")
         second = jobs.reply(first, "go on")["id"]
@@ -442,7 +452,7 @@ class RunJobTests(RunnerTestCase):
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
         for fail_on_notes in (False, True):
-            jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+            jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
             ids = []
             for n, (fresh, output) in enumerate(turns):
                 fixture.write_text("\n".join(json.dumps(e) for e in (
@@ -474,7 +484,7 @@ class RunJobTests(RunnerTestCase):
         os.environ["FAKE_FIXTURE"] = str(fixture)
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
         self.codex_turn(fixture, "t1", 50000, 100)
         first = jobs.start("r1", "codex", "first")["id"]
         self.assertEqual(run_job(first), "done")
@@ -496,7 +506,7 @@ class RunJobTests(RunnerTestCase):
         os.environ["FAKE_FIXTURE"] = str(fixture)
         self.store.update_run("r1", status="active", parallel=5, worker_tier="low",
                               manager_tier="low")
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
         self.codex_turn(fixture, "t1", 50000, 100)
         first = jobs.start("r1", "codex", "first")["id"]
         self.assertEqual(run_job(first), "done")
@@ -630,10 +640,21 @@ class RunJobTests(RunnerTestCase):
         self.assertTrue(error.startswith("bad news "))
         self.assertIn("truncated", error)
 
+    def test_claude_empty_success_after_error_fails_job(self):
+        fixture = self.tmp / "failed.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        fixture.write_text('{"type":"result","is_error":true,"result":"boom"}\n'
+                           '{"type":"system","subtype":"init"}\n'
+                           '{"type":"result","result":""}\n')
+        j = self.job()
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual((self.get(j)["error"], self.get(j)["result"]), ("boom", ""))
+
     def test_claude_last_error_keeps_partial_answer(self):
         fixture = self.tmp / "failed.jsonl"
         os.environ["FAKE_FIXTURE"] = str(fixture)
-        for fields, expected in (({"is_error": True}, "claude reported an error"),
+        for fields, expected in (({"is_error": True, "result": "boom"}, "boom"),
+                                 ({"is_error": True}, "claude reported an error"),
                                  ({"subtype": "error_during_execution"}, "error_during_execution")):
             with self.subTest(fields=fields):
                 events = [{"type": "result", "result": "progress"},
@@ -681,6 +702,25 @@ class RunJobTests(RunnerTestCase):
                          f"cannot run '{self.fake_bin('claude')}': "
                          f"working folder '{self.work}' not found")
 
+    def test_tool_path_is_fixed_before_spawn(self):
+        self.set_bin("claude", "claude")
+        decoy = self.work / "claude"
+        decoy.write_text("#!/bin/sh\nexit 42\n")
+        decoy.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=f":.:bin:{FAKES}"):
+            jobs = Jobs(store=self.store)
+            run = jobs.start_run("pair", cwd=self.work)
+            os.environ["PATH"] = "."
+            job = jobs.start(run["id"], "claude", "task")
+            self.addCleanup(self.stop_runner, job["pid"])
+            [ended] = jobs.wait([job["id"]], timeout=5)
+            self.assertEqual(ended["status"], "done", ended["error"])
+
+    def test_explicit_relative_tool_is_relative_to_caller(self):
+        self.set_bin("claude", os.path.relpath(FAKES / "claude"))
+        j = self.job()
+        self.assertEqual(run_job(j), "done", self.get(j)["error"])
+
     def test_missing_binary(self):
         self.set_bin("codex", "/nonexistent/codex")
         j = self.job(tool="codex")
@@ -688,6 +728,20 @@ class RunJobTests(RunnerTestCase):
         job = self.get(j)
         self.assertEqual(job["error"], "cannot run '/nonexistent/codex': not found")
         self.assertIsNotNone(job["finished"])
+
+    def test_oversized_line_is_skipped_once_then_parsing_resumes(self):
+        fixture = self.tmp / "large"
+        fixture.write_bytes(b"before\n" + b"x" * (16 * 1024 * 1024 + 1)
+                            + b'\n{"type":"result","result":"ok"}\n')
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        j = self.job()
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(self.get(j)["result"], "ok")
+        log = paths.log_path(j)
+        self.assertLess(log.stat().st_size, 200)
+        self.assertEqual(log.read_text().splitlines(),
+                         ["before", "trio: skipped oversized output line",
+                          '{"type":"result","result":"ok"}'])
 
     def test_no_answer_in_output(self):
         junk = self.tmp / "junk.txt"
@@ -707,6 +761,12 @@ class RunJobTests(RunnerTestCase):
         self.assertGreater(usage.counted(), 0)
         self.assertEqual(usage, Usage(len("do the thing") // 4, 0,
                                       len("a fairly long answer") // 4, True))
+
+    def test_unusable_heartbeat_folder_still_settles_job(self):
+        (self.home / "logs").touch()
+        j = self.job()
+        self.assertEqual(run_job(j), "failed")
+        self.assertIn("runner error", self.get(j)["error"])
 
     def test_runner_error_marks_job_failed_and_stops_tool(self):
         os.environ["FAKE_DELAY"] = "1"   # the fake would go on for two more lines, 2 s
@@ -1287,6 +1347,27 @@ class ProcessTests(RunnerTestCase):
         self.addCleanup(zombie.kill)
         self.assertTrue(wait_for(lambda: not pid_alive(zombie.pid), 5))
 
+    def test_old_launcher_restores_pythonpath_and_resolves_program(self):
+        self.set_bin("claude", "claude")
+        decoy = self.work / "claude"
+        decoy.write_text("#!/bin/sh\nexit 1\n")
+        decoy.chmod(0o755)
+        keep = str(self.tmp / "keep")
+        for saved, expected in [(json.dumps(keep), keep), ("null", None), ('""', None),
+                                (keep, keep), ("", None)]:
+            with self.subTest(saved=saved):
+                j = self.job()
+                env = dict(os.environ, PATH=f":.:{FAKES}", PYTHONPATH=str(REPO),
+                           TRIO_OWN_PYTHONPATH=saved)
+                env.pop("TRIO_PROGRAM", None)
+                subprocess.run([sys.executable, "-P", "-m", "triolib.runner", j],
+                               cwd=self.work, env=env, check=True, timeout=10)
+                self.assertEqual(self.get(j)["status"], "done")
+                call = json.loads(self.fake_log.read_text().splitlines()[-1])
+                self.assertNotIn("TRIO_PROGRAM", call["env"])
+                self.assertNotIn("TRIO_OWN_PYTHONPATH", call["env"])
+                self.assertEqual(call["pythonpath"], expected)
+
     def test_spawn_runner(self):
         j = self.job()
         pid = self.start_runner(j)
@@ -1335,19 +1416,38 @@ class ProcessTests(RunnerTestCase):
     def test_runner_ignores_a_dot_pythonpath_entry(self):
         self.assertEqual(self.from_a_folder_with_decoys("."), ".")
 
-    def test_runners_own_pythonpath_is_only_trios_folder(self):
-        seen = []
+    def test_runner_ignores_python_user_base(self):
+        base = self.tmp / "user"
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site = base / "lib" / version / "site-packages"
+        site.mkdir(parents=True)
+        marker = self.tmp / "user-site-ran"
+        # The fake tool itself is Python and inherits the original environment.
+        (site / "usercustomize.py").write_text(
+            "from pathlib import Path\n"
+            "if b'triolib.runner' in Path('/proc/self/cmdline').read_bytes():\n"
+            f"    Path({str(marker)!r}).touch()\n")
+        with mock.patch.dict(os.environ, PYTHONUSERBASE=str(base)):
+            self.from_a_folder_with_decoys(None)
+        self.assertFalse(marker.exists())
+
+    def test_runner_ignores_python_cache_prefix(self):
+        cache = self.tmp / "cache"
+        with mock.patch.dict(os.environ, PYTHONPYCACHEPREFIX=str(cache)):
+            self.from_a_folder_with_decoys(None)
+        self.assertFalse(list(cache.rglob("triolib/*.pyc")))
+
+    def test_spawn_runner_passes_absolute_state_folder(self):
+        j = self.job()
         real = subprocess.Popen
 
-        def popen(cmd, *args, **kw):
-            seen.append(kw["env"])
-            return real(cmd, *args, **kw)
-        os.environ["PYTHONPATH"] = os.pathsep + "/somewhere"
-        self.addCleanup(restore_env, "PYTHONPATH", None)
-        j = self.job()
-        with mock.patch.object(runner.subprocess, "Popen", side_effect=popen):
+        def from_work(cmd, **kwargs):
+            self.assertEqual(kwargs["env"]["TRIO_HOME"], str(self.home))
+            return real(cmd, cwd=self.work, **kwargs)
+
+        with contextlib.chdir(self.tmp), mock.patch.dict(os.environ, TRIO_HOME="home"), \
+                mock.patch.object(runner.subprocess, "Popen", side_effect=from_work):
             self.start_runner(j)
-        self.assertEqual(seen[0]["PYTHONPATH"], str(REPO))
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
 
     def test_runner_is_started_with_safe_path(self):
@@ -1360,7 +1460,8 @@ class ProcessTests(RunnerTestCase):
         j = self.job()
         with mock.patch.object(runner.subprocess, "Popen", side_effect=popen):
             self.start_runner(j)
-        self.assertEqual(started[0], [sys.executable, "-P", "-m", "triolib.runner", j])
+        self.assertEqual(started[0][:3], [sys.executable, "-I", "-c"])
+        self.assertEqual(started[0][-2:], ["triolib.runner", j])
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
 
     def test_spawn_runner_for_a_job_that_does_not_exist(self):
@@ -1393,7 +1494,7 @@ class ProcessTests(RunnerTestCase):
         self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
 
     def test_entry_point_unknown_job(self):
-        out = subprocess.run([sys.executable, "-m", "triolib.runner", "j99"], cwd=REPO,
+        out = subprocess.run(runner.runner_command("j99", REPO), cwd=REPO,
                              capture_output=True, text=True, timeout=10)
         self.assertNotEqual(out.returncode, 0)
         self.assertEqual(len(out.stderr.strip().splitlines()), 1)
@@ -1418,6 +1519,23 @@ class RunnerSignalTests(RunnerTestCase):
         self.assertTrue(wait_for(lambda: self.fakes_alive(), 5))
         self.assertEqual(self.get(j)["status"], "running")
         return j, pid
+
+    def test_live_runner_invisible_to_proc_survives_sweep_and_accepts_cancel(self):
+        j, pid = self.started(FAKE_DELAY="5")
+        jobs = Jobs(self.store)
+        alive = self.home / "logs" / f"{j}.alive"
+        self.store.update_job(j, started=time.time() - 60)
+        with mock.patch("triolib.jobs.is_runner", return_value=False):
+            self.assertEqual(jobs.status("r1")["runs"][0]["jobs"][0]["status"], "running")
+            first = alive.stat().st_mtime_ns
+            self.assertTrue(wait_for(lambda: alive.stat().st_mtime_ns > first, 3))
+            self.assertEqual(jobs.wait([j], timeout=0)[0]["status"], "running")
+            with mock.patch("triolib.jobs.os.kill") as kill:
+                self.assertEqual(jobs.cancel(j)["status"], "running")
+                kill.assert_not_called()
+            self.assertEqual(jobs.wait([j], timeout=5)[0]["status"], "cancelled")
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
+        self.assertFalse(alive.exists())
 
     def test_hup_int_and_quit_cancel_the_job_as_term_does(self):
         for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
@@ -1539,6 +1657,7 @@ class MarkedProcessTests(RunnerTestCase):
         self.assertTrue(wait_for(lambda: not pid_alive(pid), 5))
         return j
 
+    @mock.patch("triolib.jobs.ALIVE_SECONDS", 0)
     def test_cancel_after_runner_killed(self):
         j = self.killed_runner()
         self.assertEqual(Jobs(self.store).cancel(j)["status"], "cancelled")
@@ -1546,7 +1665,11 @@ class MarkedProcessTests(RunnerTestCase):
 
     def test_sweep_after_runner_killed(self):
         j = self.killed_runner()
-        self.assertEqual(Jobs(self.store).wait([j], timeout=0)[0]["status"], "failed")
+        jobs = Jobs(self.store)
+        self.assertEqual(jobs.wait([j], timeout=0)[0]["status"], "running")
+        with mock.patch("triolib.jobs.ALIVE_SECONDS", 0.5):
+            self.assertEqual(jobs.wait([j], timeout=3)[0]["status"], "failed")
+        self.assertFalse((self.home / "logs" / f"{j}.alive").exists())
         self.assert_children_gone()
 
     def test_done(self):
@@ -1601,7 +1724,7 @@ class StoppedBeforeUsageTests(RunnerTestCase):
         j = self.job(tool="codex", cap=30001, prompt=self.PROMPT)
         self.assertEqual(self.cancelled(j), "cancelled")
         self.assertEqual(self.get(j)["usage"], Usage(20001, 0, 0, True))   # ceil(30001 / 1.5)
-        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id: 999999999)
+        jobs = Jobs(store=self.store, config=load_config(), spawn=lambda job_id, program: 999999999)
         self.assertGreaterEqual(jobs.counted(self.get(j)), 30001)
         self.assertTrue(jobs.status("r1")["runs"][0]["by_tool"]["codex"]["estimated"])
 
