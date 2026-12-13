@@ -12,7 +12,7 @@ import sqlite3
 import sys
 
 from . import __version__
-from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens, skills_for
+from .config import DEFAULTS, TIERS, ConfigError, canonical_tool, load_config, parse_tokens, skills_for
 from .context import runner_ancestors, worker_context
 from .jobs import MAX_BRIEF_BYTES, Jobs, TrioError, usage_line
 from .paths import StateError, config_path
@@ -110,7 +110,8 @@ TOOLS = [
           body=_text("The message, at most 4000 characters.", maxLength=BOARD_LIMIT),
           run=_name(_RUN_OPT),
           to=_text("A tool on this team. Omit for everyone.")),
-    _tool("board_read", "Read the newest 50 matching messages, oldest first.",
+    _tool("board_read", "Read the newest 50 matching messages, oldest first. "
+          "Older messages cannot be read through this tool.",
           run=_name(_RUN_OPT),
           since=_number("Only messages with an id above this number.", maximum=MAX_ID)),
     _tool("status", "Show runs, their jobs and token usage; the newest five runs if no run "
@@ -245,7 +246,8 @@ def wait(jobs, ctx, a):
             entry["text"] = text
         if job["structured"] is not None:
             if len(_compact(job["structured"])) > RESULT_LIMIT:
-                entry["note"] = f"structured answer omitted (too long). See trio log {job['id']}"
+                entry["note"] = ("structured answer omitted (too long). The JSON is in the "
+                                 f"raw output file whose path trio log {job['id']} prints.")
             else:
                 entry["structured"] = job["structured"]
         if job["error"]:
@@ -261,11 +263,18 @@ def reply(jobs, ctx, a):
 
 def board_post(jobs, ctx, a):
     run = _run_for(jobs, ctx, a)
-    if "to" in a and a["to"] not in seats(run["flow"], run["manager"], run["workers"]):
-        raise ArgError("'to' must name a tool on this team or be omitted")
+    recipient = None
+    if "to" in a:
+        error = "'to' must name a tool on this team or be omitted"
+        try:
+            recipient = canonical_tool(a["to"])
+        except ConfigError:
+            raise ArgError(error) from None
+        if recipient not in seats(run["flow"], run["manager"], run["workers"]):
+            raise ArgError(error)
     own = jobs.store.get_job(ctx["job"]) if ctx.get("job") else None
     sender = f"{own['tool']}:{own['id']}" if own else (ctx.get("caller") or "user")
-    message_id = jobs.store.post(run["id"], sender, a["body"], recipient=a.get("to"))
+    message_id = jobs.store.post(run["id"], sender, a["body"], recipient=recipient)
     if message_id is None:
         raise ArgError("body must contain a message")
     return f"posted #{message_id}"

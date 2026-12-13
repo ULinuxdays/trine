@@ -414,6 +414,18 @@ class RemoveTests(SetupTestCase):
             self.assertFalse(d.exists())
         self.assertFalse(self.link().is_symlink())
 
+    def test_remove_reports_hung_list_and_tries_other_tools(self):
+        marker = self.tmp / "listed"
+        self.write_bins(codex=self.script("slow-list",
+            f'if [ "$2" = list ]; then echo listed > "{marker}"; exec /usr/bin/sleep 10; fi\n'
+            'echo "removal failed" >&2; exit 1\n'))
+        self.addCleanup(setattr, setup_mod, "TIMEOUT", setup_mod.TIMEOUT)
+        setup_mod.TIMEOUT = 0.5
+        self.assertEqual(self.setup(remove=True), 1, self.lines)
+        self.assertTrue(marker.exists())
+        self.assertIn("✗ codex: removal failed", self.lines)
+        self.assertEqual([t for t, _ in self.calls()], ["claude", "antigravity"])
+
     def test_remove_reports_hung_mcp_remove_and_tries_other_tools(self):
         slow = self.script("slow", "exec /usr/bin/sleep 10\n")
         self.write_bins(codex=slow)
@@ -764,6 +776,10 @@ class SkillTests(SetupTestCase):
             expected = [level, s["manager"], s["worker"], subagents,
                         str(s["review_rounds"]), str(s["parallel"]), ceiling]
             self.assertEqual([c.strip("`") for c in rows[level]], expected)
+
+    def test_board_read_describes_unreachable_messages(self):
+        [row] = [r for r in self.table_rows() if r[0] == "`board_read`"]
+        self.assertIn("Older messages cannot be read through this tool", row[1])
 
     def test_delegate_row_lists_board(self):
         [row] = [r for r in self.table_rows() if r[0] == "`delegate`"]

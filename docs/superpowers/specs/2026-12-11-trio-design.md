@@ -277,8 +277,9 @@ restriction on `delegate`.
 - **Manager ↔ worker:** direct. `delegate` starts a job, `wait` collects it,
   `reply` continues that worker's own session with a follow-up.
 - **Worker ↔ worker:** a shared board per run. Each worker's brief includes the
-  newest 20 messages that fit in 30,000 bytes, with a count of older messages
-  omitted. Trio posts the notes at the end of each answer as one line.
+  newest 20 messages that fit in both 30,000 bytes and the space left in the
+  120,000-byte brief. It counts omitted messages when the notice fits.
+  Trio posts the notes at the end of each answer as one line.
   Workers get no trio tools, because no headless tool will call them.
   A council member's first answer is briefed without the board, so
   the three first answers are independent.

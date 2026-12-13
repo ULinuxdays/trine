@@ -529,6 +529,16 @@ class InterruptTests(CliTestCase):
 
 
 class OutputAndFolderTests(CliTestCase):
+    def test_folder_errors_are_cleaned_for_stderr(self):
+        folder = self.tmp / "bad\x1b\u202e\u2028\nname"
+        for terminal, chars in ((True, "??"), (False, "\u202e\u2028")):
+            stream = io.StringIO()
+            with mock.patch.object(stream, "isatty", return_value=terminal), \
+                    contextlib.redirect_stderr(stream):
+                self.assertEqual(main(["run", "--cwd", str(folder), "x"]), cli.EXIT_ERROR)
+            self.assertEqual(stream.getvalue(),
+                             f"trio: no such folder {self.tmp}/bad?{chars} name\n")
+
     def test_file_error(self):
         # Python escapes the filename in str(error), but leaves strerror verbatim.
         error = PermissionError(errno.EACCES, "Permission\n\x1bdenied", "/tmp/a\n\x1bfile")

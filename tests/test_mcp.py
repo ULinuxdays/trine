@@ -151,6 +151,10 @@ class SchemaTests(McpTestCase):
             for name, prop in schema["properties"].items():
                 self.assertTrue(prop["description"].strip(), (tool["name"], name))
 
+    def test_board_read_describes_unreachable_messages(self):
+        [read] = [t for t in TOOLS if t["name"] == "board_read"]
+        self.assertIn("Older messages cannot be read through this tool", read["description"])
+
     def test_spend_names_the_levels(self):
         [start] = [t for t in TOOLS if t["name"] == "team_start"]
         self.assertIn("low, medium, high or max", start["inputSchema"]["properties"]["spend"]
@@ -308,7 +312,8 @@ class DelegateWaitTests(McpTestCase):
         job = json.loads(self.ok("wait", {"jobs": ["j1"]}))["jobs"][0]
         self.assertNotIn("structured", job)
         self.assertIn("structured", job["note"])
-        self.assertIn("trio log j1", job["note"])
+        self.assertIn("JSON is in the raw output file whose path trio log j1 prints",
+                      job["note"])
         self.assertEqual(job["text"], "answer")
         self.assertLessEqual(len(job["error"]), 500)
         self.assertIn("truncated", job["error"])
@@ -541,9 +546,16 @@ class BoardTests(McpTestCase):
         self.assertIn("r9", self.refused("board_post", {"run": "r9", "body": "a"}))
         self.assertIn("r9", self.refused("board_read", {"run": "r9"}))
 
+    def test_recipient_alias_is_stored_as_the_team_tool(self):
+        self.ok("team_start", {"mode": "lead", "workers": ["antigravity"]})
+        for to in ("agy", " AGY "):
+            self.ok("board_post", {"run": "r1", "body": "hi", "to": to})
+        messages = json.loads(self.ok("board_read", {"run": "r1"}))["messages"]
+        self.assertEqual([m["to"] for m in messages], ["antigravity", "antigravity"])
+
     def test_recipient_must_be_on_team(self):
         self.ok("team_start", {"mode": "lead", "workers": ["claude"]})
-        for to in ("", "antigravity", "codex\nforged", "a" * 130000):
+        for to in ("", "antigravity", "agy", "codex\nforged", "a" * 130000):
             with self.subTest(size=len(to)):
                 error = self.refused("board_post", {"run": "r1", "body": "hi", "to": to})
                 self.assertEqual(len(error.splitlines()), 1)

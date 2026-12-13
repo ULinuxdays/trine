@@ -327,21 +327,28 @@ class BriefSizeTests(JobsTestCase):
         self.assertIn("18" + "€" * 3998 + "\n[user] 19" + "€" * 3998, prompt)
         self.assertNotIn("17€", prompt)
 
-    def test_the_built_brief_is_limited(self):
+    def test_largest_task_with_full_four_byte_board(self):
         self.jobs.start_run("lead")
         for i in range(20):
-            self.store.post("r1", "codex:j9", "n" * 2000)
-        task = "x" * (MAX_PROMPT_BYTES - 1000)
-        with self.assertRaises(TrioError) as e:
-            self.jobs.start("r1", "codex", task)
-        self.assertRegex(str(e.exception),
-                         r"^the brief for this job would be \d+ bytes \(limit 120000\); "
-                         r".+$")
-        self.assertNotIn("task", str(e.exception))
-        self.assertGreater(int(str(e.exception).split()[7]), 120000)
+            self.store.post("r1", "user", chr(0x1f600 + i) * 2000)
+        task = "😀" * (MAX_PROMPT_BYTES // 4)
+        prompt = self.jobs.start("r1", "codex", task)["prompt"]
+        self.assertLessEqual(len(prompt.encode()), 120000)
+        self.assertIn(task, prompt)
+        self.assertIn("(18 older messages omitted)\n[user] " + chr(0x1f612) * 2000 +
+                      "\n[user] " + chr(0x1f613) * 2000, prompt)
+        self.assertEqual(prompt.count("[user]"), 2)
+
+    def test_the_built_brief_is_limited(self):
+        self.jobs.start_run("lead")
+        with mock.patch("triolib.jobs.team.brief", return_value="€" * 40001), \
+                self.assertRaises(TrioError) as e:
+            self.jobs.start("r1", "codex", "task")
+        self.assertEqual(str(e.exception),
+                         "the brief for this job would be 120003 bytes (limit 120000 bytes). "
+                         "Move task details into a file and point to it.")
         self.assertEqual(self.store.list_jobs("r1"), [])
         self.assertEqual(self.spawn.calls, [])
-        self.jobs.start("r1", "codex", task, board=False)
 
 
 class WeightedCountTests(JobsTestCase):

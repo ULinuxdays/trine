@@ -26,7 +26,7 @@ opinion and `lead` for building. With no spend level named, use `low`.
 | `wait` | Wait for jobs (`jobs`, optional `seconds`) and get their answers and the newest board messages. |
 | `reply` | Send a follow-up (`job`, `message`) to a finished job's session; this starts a new job. |
 | `board_post` | Post a one-line message (`body`, optional `run`, `to`). Use a tool on the team for `to` or omit it for everyone. |
-| `board_read` | Read up to the newest 50 matching messages (optional `run`, `since`), oldest first. `truncated` signals older matches. |
+| `board_read` | Read up to the newest 50 matching messages (optional `run`, `since`), oldest first. `truncated` signals older matches. Older messages cannot be read through this tool. |
 | `status` | Show runs, their jobs and token usage (optional `run`), with a usage line per run. |
 | `cancel` | Cancel a queued or running job (`job`). |
 

@@ -12,10 +12,10 @@ from .context import is_runner
 from .leftovers import kill_leftovers
 from .runner import spawn_runner
 from .store import ACTIVE, TERMINAL, Store
+from .team import MAX_BRIEF_BYTES
 from .usage import Usage
 
 MAX_PROMPT_BYTES = 100_000   # the task text
-MAX_BRIEF_BYTES = 120_000    # the prompt built from it: one argument must stay under 128 KiB
 BOARD_LINES = 20
 STATUS_TASK_LIMIT = 200
 ROLES = ("manager", "checker", "worker")
@@ -247,7 +247,8 @@ class Jobs:
             size = len(built["prompt"].encode("utf-8"))
             if size > MAX_BRIEF_BYTES:
                 raise TrioError(f"the brief for this job would be {size} bytes "
-                                f"(limit {MAX_BRIEF_BYTES}); reduce the brief or hide the board")
+                                f"(limit {MAX_BRIEF_BYTES} bytes). "
+                                "Move task details into a file and point to it.")
             job = self.store.create_job(run_id=run["id"], cap=cap, status="queued", **built)
         try:
             pid = self.spawn(job["id"])

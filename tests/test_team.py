@@ -200,6 +200,20 @@ class BriefTests(TrioTestCase):
         self.assertEqual(at, sorted(at))
         self.assertNotIn("delegate through trio", text)
 
+    def test_board_notice_at_the_byte_limit(self):
+        board = [{"sender": "user", "body": "😀" * 4000}]
+        notice = "(1 older message omitted)"
+        empty = brief(RUN, "worker", "", 0, [])
+        size = len(empty.replace("(empty)", notice).encode())
+        task = "x" * (120000 - size)
+        prompt = brief(RUN, "worker", task, 0, board)
+        self.assertIn(notice, prompt)
+        self.assertEqual(len(prompt.encode()), 120000)
+        tight = brief(RUN, "worker", task + "x", 0, board)
+        self.assertNotIn("Board so far", tight)
+        self.assertNotIn(notice, tight)
+        self.assertLessEqual(len(tight.encode()), 120000)
+
     def test_recipient_is_shown(self):
         board = [{"sender": "claude", "recipient": "codex", "body": "use port 9"},
                  {"sender": "user", "recipient": None, "body": "keep it small"}]

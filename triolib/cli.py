@@ -81,7 +81,8 @@ def _silence_stdout() -> None:
 
 def _complain(line) -> None:
     try:
-        print(line, file=sys.stderr, flush=True)
+        clean = shown(line, terminal=sys.stderr.isatty()).replace("\n", " ")
+        print(clean, file=sys.stderr, flush=True)
     except OSError:
         _silence(sys.stderr)
 
@@ -419,5 +420,5 @@ def main(argv: "list[str] | None" = None) -> int:
     except OSError as e:
         _silence_stdout()
         detail = str(e) if e.filename is not None else e.strerror or e
-        _complain(shown(f"trio: {detail}", terminal=sys.stderr.isatty()).replace("\n", " "))
+        _complain(f"trio: {detail}")
         return EXIT_STOPPED
