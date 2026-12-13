@@ -14,11 +14,11 @@ import sys
 from . import __version__
 from .config import DEFAULTS, TIERS, ConfigError, load_config, parse_tokens, skills_for
 from .context import runner_ancestors, worker_context
-from .jobs import Jobs, TrioError, usage_line
+from .jobs import MAX_BRIEF_BYTES, Jobs, TrioError, usage_line
 from .paths import StateError, config_path
-from .runner import NOTES_MARKER, answer_without_notes, claimed_depth
+from .runner import NOTES_MARKER, answer_without_notes, claimed_depth, short_error
 from .store import ACTIVE, MAX_ID
-from .team import role_sheet
+from .team import role_sheet, seats
 
 # Capability probes (Codex sends resources/list): answered with nothing to offer, at any depth.
 EMPTY_LISTS = {"resources/list": {"resources": []},
@@ -28,6 +28,7 @@ PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 RESULT_LIMIT = 12000
 BOARD_LIMIT = 4000
 BOARD_IN_WAIT = 5
+BOARD_READ_LIMIT = 50
 MAX_WAIT_JOBS = 20
 
 PARSE_ERROR, INVALID_REQUEST, NO_METHOD, INVALID_PARAMS, INTERNAL = (
@@ -70,7 +71,7 @@ TOOLS = [
           mode=_name("Team mode from the config, such as lead, council, relay or pair."),
           spend=_text("Spend level that sets tiers, limits and the token ceiling: "
                       "low, medium, high or max.", minLength=1, default="low"),
-          task=_text("The overall task the team is working on."),
+          task=_text(f"The overall task, at most {MAX_BRIEF_BYTES} UTF-8 bytes."),
           cap={"type": ["integer", "string"],
                "description": "Token ceiling for the run, such as 500000 or \"500k\"; "
                               "0 means none."},
@@ -108,8 +109,8 @@ TOOLS = [
     _tool("board_post", "Post a short message on the run's shared board.", ["body"],
           body=_text("The message, at most 4000 characters.", maxLength=BOARD_LIMIT),
           run=_name(_RUN_OPT),
-          to=_text("Who the message is for, such as codex; omit for everyone.")),
-    _tool("board_read", "Read the run's shared board, oldest message first.",
+          to=_text("A tool on this team. Omit for everyone.")),
+    _tool("board_read", "Read the newest 50 matching messages, oldest first.",
           run=_name(_RUN_OPT),
           since=_number("Only messages with an id above this number.", maximum=MAX_ID)),
     _tool("status", "Show runs, their jobs and token usage; the newest five runs if no run "
@@ -199,14 +200,14 @@ def _job_summary(job: dict) -> dict:
     return out
 
 
-def _run_for(jobs, ctx, args) -> str:
+def _run_for(jobs, ctx, args) -> dict:
     run_id = args.get("run") or ctx.get("run")
     if not run_id:
         raise ArgError("a run is needed: pass 'run', such as r1")
     run = jobs.store.get_run(run_id)
     if run is None:
         raise TrioError(f"no such run {run_id}")
-    return run["id"]
+    return run
 
 
 def _board(messages: list) -> list:
@@ -215,6 +216,8 @@ def _board(messages: list) -> list:
 
 
 def team_start(jobs, ctx, a):
+    if len(a.get("task", "").encode()) > MAX_BRIEF_BYTES:
+        raise ArgError(f"task must be at most {MAX_BRIEF_BYTES} UTF-8 bytes")
     cap = parse_tokens(a["cap"]) if "cap" in a else None
     run = jobs.start_run(a["mode"], a["spend"], cwd=a.get("cwd"), task=a.get("task", ""),
                          caller=ctx.get("caller"), manager=a.get("manager"),
@@ -241,9 +244,12 @@ def wait(jobs, ctx, a):
                 text = text[:RESULT_LIMIT] + f"… (truncated; full answer: trio log {job['id']})"
             entry["text"] = text
         if job["structured"] is not None:
-            entry["structured"] = job["structured"]
+            if len(_compact(job["structured"])) > RESULT_LIMIT:
+                entry["note"] = f"structured answer omitted (too long). See trio log {job['id']}"
+            else:
+                entry["structured"] = job["structured"]
         if job["error"]:
-            entry["error"] = job["error"]
+            entry["error"] = short_error(job["error"])
         entries.append(entry)
     board = jobs.store.messages(done[0]["run_id"], limit=BOARD_IN_WAIT)
     return _compact({"jobs": entries, "board": _board(board)})
@@ -254,15 +260,24 @@ def reply(jobs, ctx, a):
 
 
 def board_post(jobs, ctx, a):
-    run_id = _run_for(jobs, ctx, a)
+    run = _run_for(jobs, ctx, a)
+    if "to" in a and a["to"] not in seats(run["flow"], run["manager"], run["workers"]):
+        raise ArgError("'to' must name a tool on this team or be omitted")
     own = jobs.store.get_job(ctx["job"]) if ctx.get("job") else None
     sender = f"{own['tool']}:{own['id']}" if own else (ctx.get("caller") or "user")
-    return f"posted #{jobs.store.post(run_id, sender, a['body'], recipient=a.get('to'))}"
+    message_id = jobs.store.post(run["id"], sender, a["body"], recipient=a.get("to"))
+    if message_id is None:
+        raise ArgError("body must contain a message")
+    return f"posted #{message_id}"
 
 
 def board_read(jobs, ctx, a):
-    messages = jobs.store.messages(_run_for(jobs, ctx, a), since=a.get("since", 0))
-    return _compact({"messages": _board(messages)})
+    messages = jobs.store.messages(_run_for(jobs, ctx, a)["id"], since=a.get("since", 0),
+                                   limit=BOARD_READ_LIMIT + 1)
+    result = {"messages": _board(messages[-BOARD_READ_LIMIT:])}
+    if len(messages) > BOARD_READ_LIMIT:
+        result["truncated"] = True
+    return _compact(result)
 
 
 def status(jobs, ctx, a):

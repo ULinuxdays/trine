@@ -64,7 +64,7 @@ schema-shaped answer, and reported token usage.
 | Schema | `--json-schema '<json>'` → `result.structured_output` | `--output-schema <file>` → final `agent_message` text is the JSON | `--json-schema '<json>'` → `result.structured_output` |
 | Session id | `result.session_id` | `thread.started.thread_id` | `init.conversation_id` |
 | Final text | `result.result` | last `item.completed` with `item.type == "agent_message"` | `result.response` |
-| Usage arrives | per assistant message (live) and in `result.usage` | only in `turn.completed` (end of turn) | per finished `agent_response` step (live) and in `result.usage` |
+| Usage arrives | per assistant message (partial output count) and in `result.usage` | only in `turn.completed` (end of turn) | per finished `agent_response` step (live) and in `result.usage` |
 | Fresh input | `input_tokens + cache_creation_input_tokens` | `input_tokens − cached_input_tokens` | `input_tokens` |
 | Cached input | `cache_read_input_tokens` | `cached_input_tokens` | `cache_read_tokens` |
 | Output | `output_tokens` | `output_tokens` | `output_tokens` (includes thinking) |
@@ -277,9 +277,10 @@ restriction on `delegate`.
 - **Manager ↔ worker:** direct. `delegate` starts a job, `wait` collects it,
   `reply` continues that worker's own session with a follow-up.
 - **Worker ↔ worker:** a shared board per run. Each worker's brief includes the
-  board so far, and the notes section at the end of its answer is posted for
-  it automatically. Workers get no trio tools, because no headless tool will
-  call them. A council member's first answer is briefed without the board, so
+  newest 20 messages that fit in 30,000 bytes, with a count of older messages
+  omitted. Trio posts the notes at the end of each answer as one line.
+  Workers get no trio tools, because no headless tool will call them.
+  A council member's first answer is briefed without the board, so
   the three first answers are independent.
 - **Own subagents:** each worker's brief states its allowance from the spend
   table; it uses its tool's native subagents within that.

@@ -133,6 +133,7 @@ class ReadmeTests(unittest.TestCase):
         self.assertNotIn("the manager or you can continue it with `reply`", flat)
         self.assertIn("so the manager can continue it through the MCP `reply` tool once there "
                       "is room.", flat)
+        self.assertNotIn("per assistant message (live)", flat)
         self.assertIn("Claude's usage is not fully live: most of its output tokens are only "
                       "counted at the final event.", flat)
         from triolib import cli

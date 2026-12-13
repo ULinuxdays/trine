@@ -30,6 +30,7 @@ from .leftovers import kill_leftovers
 from .store import Store
 from .usage import Usage
 
+ERROR_LIMIT = 500
 NOTES_MARKER = "NOTES FOR TEAMMATES:"
 GRACE_SECONDS = 5.0   # SIGTERM to SIGKILL when stopping a tool
 EXIT_GRACE_SECONDS = 10.0   # after its final event, how long the tool has to exit by itself
@@ -104,6 +105,15 @@ def _last_notes_line(text: str) -> "re.Match | None":
     for found in _NOTES_LINE.finditer(text):
         pass
     return found
+
+
+def short_error(text: str, *, tail=False) -> str:
+    text = " ".join(text.splitlines())
+    if len(text) <= ERROR_LIMIT:
+        return text
+    marker = "… (truncated)"
+    keep = ERROR_LIMIT - len(marker)
+    return marker + text[-keep:] if tail else text[:keep] + marker
 
 
 def notes_from(text: str) -> str:
@@ -430,13 +440,14 @@ class _Job:
             return "done", ""
         refused = self.refusal or ", ".join(self.state.denied)
         if refused and not self.state.text.strip():   # never the tool's stderr: it suggests a bypass
-            return "failed", (f"{self.tool} was refused permission for {refused} and gave no "
-                              "answer (a headless job cannot approve it)")
+            reason = (f"{self.tool} was refused permission for {refused} and gave no "
+                      "answer (a headless job cannot approve it)")
+            return "failed", short_error(reason)
         stderr = err_file.read_text(errors="replace").strip()
         if self.state.error:
-            return "failed", self.state.error
+            return "failed", short_error(self.state.error)
         if stderr:
-            return "failed", stderr[-500:]
+            return "failed", short_error(stderr, tail=True)
         if returncode != 0:
             return "failed", f"exit code {returncode}"
         return "failed", "no answer in output"

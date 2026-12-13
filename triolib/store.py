@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -7,6 +8,11 @@ from pathlib import Path
 
 from . import paths
 from .usage import Usage
+
+
+def board_text(text: str) -> str:
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text).split())
+
 
 MAX_ID = 2**63 - 1
 OPEN_RETRY_SECONDS = 5.0
@@ -213,12 +219,19 @@ class Store:
 
     # -- messages
 
-    def post(self, run_id, sender, body, recipient=None) -> int:
+    def post(self, run_id, sender, body, recipient=None) -> int | None:
+        body = board_text(body)
+        if not body:
+            return None
         cur = self.conn.execute(
             "INSERT INTO messages (run_id, sender, recipient, body, created)"
             " VALUES (?, ?, ?, ?, ?)",
             (run_id, sender, recipient, body, time.time()))
         return cur.lastrowid
+
+    def message_count(self, run_id) -> int:
+        return self.conn.execute("SELECT count(*) FROM messages WHERE run_id = ?",
+                                 (run_id,)).fetchone()[0]
 
     def messages(self, run_id, since: int = 0, limit: int | None = None) -> list[dict]:
         sql = ("SELECT * FROM messages WHERE run_id = ? AND id > ? ORDER BY id DESC")

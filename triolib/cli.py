@@ -22,16 +22,22 @@ CANNOT_CONTINUE = ("this run cannot be continued from the terminal: "
                    "start it again with a higher --cap")
 
 _UNSHOWN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # control characters but \t and \n
+_TERMINAL_FORMAT = re.compile("[\u2028-\u202e\u2066-\u2069]")
 
 
-def shown(text) -> str:
-    """Text from a model or a tool made safe for a terminal: no carriage returns, and `?`
-    for every other control character except newline and tab."""
-    return _UNSHOWN.sub("?", str(text).replace("\r", ""))
+def shown(text, *, terminal=True) -> str:
+    """Strip CR and mask controls except LF and tab. On terminals also mask
+    Unicode line separators and bidirectional overrides, embeddings and isolates."""
+    clean = _UNSHOWN.sub("?", str(text).replace("\r", ""))
+    return _TERMINAL_FORMAT.sub("?", clean) if terminal else clean
+
+
+def _stdout(text) -> str:
+    return shown(text, terminal=sys.stdout.isatty())
 
 
 def say(line) -> None:
-    print(shown(line), flush=True)   # progress must reach a pipe as it happens
+    print(_stdout(line), flush=True)   # progress must reach a pipe as it happens
 
 
 def _ceiling(tokens) -> str:
@@ -189,11 +195,11 @@ def cmd_status(jobs: Jobs, args) -> int:
     if not runs:
         print("no runs yet")
     for run in runs:
-        print(shown(f"run {run['id']} · {run['mode']} · {run['spend']} · {run['status']} · "
-                    f"ceiling {_ceiling(run['ceiling'])}"))
+        print(_stdout(f"run {run['id']} · {run['mode']} · {run['spend']} · {run['status']} · "
+                      f"ceiling {_ceiling(run['ceiling'])}"))
         for job in run["jobs"]:
-            print(shown(f"{job['id']} {job['tool']} {job['role']}@{job['tier']} {job['status']} "
-                        f"{fmt_tokens(job['counted'])}"))
+            print(_stdout(f"{job['id']} {job['tool']} {job['role']}@{job['tier']} {job['status']} "
+                          f"{fmt_tokens(job['counted'])}"))
         print(usage_line(run))
     return EXIT_DONE
 
@@ -202,9 +208,9 @@ def cmd_log(jobs: Jobs, args) -> int:
     job = jobs.wait([args.job], timeout=0)[0]
     if job["status"] != "done" or not job["result"]:
         error = f": {job['error']}" if job["error"] else ""
-        print(shown(f"job {job['id']} {job['status']}{error}").replace("\n", " "))
+        print(_stdout(f"job {job['id']} {job['status']}{error}").replace("\n", " "))
     if job["result"]:
-        print(shown(job["result"]))
+        print(_stdout(job["result"]))
     print(f"raw output: {paths.log_path(job['id'])}")
     return EXIT_DONE
 
@@ -413,5 +419,5 @@ def main(argv: "list[str] | None" = None) -> int:
     except OSError as e:
         _silence_stdout()
         detail = str(e) if e.filename is not None else e.strerror or e
-        _complain(shown(f"trio: {detail}").replace("\n", " "))
+        _complain(shown(f"trio: {detail}", terminal=sys.stderr.isatty()).replace("\n", " "))
         return EXIT_STOPPED

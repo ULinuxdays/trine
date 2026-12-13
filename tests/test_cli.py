@@ -776,6 +776,17 @@ class InspectTests(CliTestCase):
         log = self.ok("log", "j1")
         self.assertEqual(log.splitlines()[0], "job j1 failed: tool said ?[31mno?")
 
+    def test_bidi_and_separators_only_replaced_on_terminal(self):
+        chars = "\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+        clean = "?" * len(chars)
+        for terminal, expected in ((False, chars), (True, clean)):
+            stream = io.StringIO()
+            with mock.patch.object(stream, "isatty", return_value=terminal), \
+                    contextlib.redirect_stdout(stream):
+                cli.say("é" + chars + "\x07")
+            self.assertEqual(stream.getvalue(), "é" + expected + "?\n")
+        self.assertEqual(cli.shown(chars), clean)
+
     def test_shown(self):
         self.assertEqual(cli.shown("a\tb\nc\r\nd\x1b\x7f\x80\x9f\xa0é✓"),
                          "a\tb\nc\nd????\xa0é✓")

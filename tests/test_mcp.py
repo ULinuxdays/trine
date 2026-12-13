@@ -231,6 +231,14 @@ class TeamStartTests(McpTestCase):
         self.assertIn("skills in jobs: on\n",
                       self.ok("team_start", {"mode": "lead", "spend": "high"}))
 
+    def test_team_task_byte_limit(self):
+        task = "€" * 40000
+        reason = self.refused("team_start", {"mode": "lead", "task": task + "x"})
+        self.assertEqual(len(reason.splitlines()), 1)
+        self.assertIn("120000", reason)
+        self.assertFalse(self.store.list_runs())
+        self.ok("team_start", {"mode": "lead", "task": task})
+
     def test_team_start_options(self):
         self.ok("team_start", {"mode": "pair", "spend": "medium", "task": "t", "cap": "500k",
                                "manager": "claude", "workers": ["agy"],
@@ -292,6 +300,18 @@ class DelegateWaitTests(McpTestCase):
                                                       "task": "x"}))
         self.assertIn("gpt", self.refused("delegate", {"run": "r1", "tool": "gpt",
                                                        "task": "x"}))
+
+    def test_wait_bounds_structured_and_old_errors(self):
+        self.run_and_job()
+        self.store.update_job("j1", status="failed", result="answer",
+                              structured={"a": "x" * RESULT_LIMIT}, error="e" * 20000)
+        job = json.loads(self.ok("wait", {"jobs": ["j1"]}))["jobs"][0]
+        self.assertNotIn("structured", job)
+        self.assertIn("structured", job["note"])
+        self.assertIn("trio log j1", job["note"])
+        self.assertEqual(job["text"], "answer")
+        self.assertLessEqual(len(job["error"]), 500)
+        self.assertIn("truncated", job["error"])
 
     def test_wait_truncates_long_answers(self):
         self.run_and_job()
@@ -492,6 +512,14 @@ class BoardTests(McpTestCase):
         self.assertEqual(json.loads(text)["messages"], [])
 
 
+    def test_post_folds_controls_and_rejects_empty(self):
+        self.ok("team_start", {"mode": "lead"})
+        controls = "\x00\x07\x1b\r\n\t\x7f\x80\x9f\u2028\u2029"
+        self.ok("board_post", {"run": "r1", "body": " a" + controls + "b   c "})
+        self.assertIn("body", self.refused("board_post", {"run": "r1", "body": controls}))
+        [msg] = self.store.messages("r1")
+        self.assertEqual(msg["body"], "a b c")
+
     def test_post_and_read(self):
         self.ok("team_start", {"mode": "lead"})
         self.assertEqual(self.ok("board_post", {"run": "r1", "body": "a", "to": "claude"}),
@@ -513,6 +541,26 @@ class BoardTests(McpTestCase):
         self.assertIn("r9", self.refused("board_post", {"run": "r9", "body": "a"}))
         self.assertIn("r9", self.refused("board_read", {"run": "r9"}))
 
+    def test_recipient_must_be_on_team(self):
+        self.ok("team_start", {"mode": "lead", "workers": ["claude"]})
+        for to in ("", "antigravity", "codex\nforged", "a" * 130000):
+            with self.subTest(size=len(to)):
+                error = self.refused("board_post", {"run": "r1", "body": "hi", "to": to})
+                self.assertEqual(len(error.splitlines()), 1)
+                self.assertLess(len(error), 200)
+        self.assertFalse(self.store.messages("r1"))
+        for to in ("claude", "codex"):
+            self.ok("board_post", {"run": "r1", "body": "hi", "to": to})
+
+    def test_board_read_limits_after_since(self):
+        self.ok("team_start", {"mode": "lead"})
+        for i in range(52):
+            self.store.post("r1", "user", str(i))
+        for since in (1, 2):
+            out = json.loads(self.ok("board_read", {"run": "r1", "since": since}))
+            self.assertEqual([m["id"] for m in out["messages"]], list(range(3, 53)))
+            self.assertEqual(out.get("truncated", False), since == 1)
+
     def test_body_limit(self):
         self.ok("team_start", {"mode": "lead"})
         self.ok("board_post", {"run": "r1", "body": "x" * 4000})
@@ -531,6 +579,14 @@ class StatusTests(McpTestCase):
         one = self.ok("status", {"run": "r1"}).split("\n")
         self.assertEqual(one[-1], "r1: used 0 of 300k")
         self.assertIn("r9", self.refused("status", {"run": "r9"}))
+
+    def test_status_shortens_task_only_in_response(self):
+        self.ok("team_start", {"mode": "lead", "task": "a" * 201})
+        data = json.loads(self.ok("status").split("\n")[0])
+        task = data["runs"][0]["task"]
+        self.assertLessEqual(len(task), 200)
+        self.assertIn("truncated", task)
+        self.assertEqual(self.store.get_run("r1")["task"], "a" * 201)
 
     def test_status_shows_idle(self):
         self.ok("team_start", {"mode": "lead"})

@@ -17,6 +17,7 @@ from .usage import Usage
 MAX_PROMPT_BYTES = 100_000   # the task text
 MAX_BRIEF_BYTES = 120_000    # the prompt built from it: one argument must stay under 128 KiB
 BOARD_LINES = 20
+STATUS_TASK_LIMIT = 200
 ROLES = ("manager", "checker", "worker")
 FOLLOW_UP = "Follow-up from the agent that briefed you:\n"
 _STATUS_HIDDEN = ("prompt", "result", "structured", "schema", "session_total")
@@ -190,8 +191,9 @@ class Jobs:
                 chosen = limit
             ro = bool(read_only) if role == "worker" else True
             shown = self.store.messages(run["id"], limit=BOARD_LINES) if board else None
+            total = self.store.message_count(run["id"]) if shown else 0
             return dict(tool=tool, role=role, tier=chosen, read_only=ro, schema=schema,
-                        prompt=team.brief(run, role, task, cap, shown, read_only=ro,
+                        prompt=team.brief(run, role, task, cap, shown, read_only=ro, board_total=total,
                                           tool_note=get_adapter(tool).read_only_note,
                                           structured=schema is not None))
 
@@ -245,8 +247,7 @@ class Jobs:
             size = len(built["prompt"].encode("utf-8"))
             if size > MAX_BRIEF_BYTES:
                 raise TrioError(f"the brief for this job would be {size} bytes "
-                                f"(limit {MAX_BRIEF_BYTES}); shorten the task or put the "
-                                "details in a file")
+                                f"(limit {MAX_BRIEF_BYTES}); reduce the brief or hide the board")
             job = self.store.create_job(run_id=run["id"], cap=cap, status="queued", **built)
         try:
             pid = self.spawn(job["id"])
@@ -363,6 +364,9 @@ class Jobs:
             entries.append(entry)
         remaining = max(0, run["ceiling"] - used) if run["ceiling"] else None
         run = dict(run, status=shown_status(run, jobs))
+        if len(run["task"]) > STATUS_TASK_LIMIT:
+            marker = "… (truncated)"
+            run["task"] = run["task"][:STATUS_TASK_LIMIT - len(marker)] + marker
         return dict(run, used=used, remaining=remaining, by_tool=by_tool, jobs=entries)
 
     # -- helpers

@@ -382,10 +382,23 @@ class RemoveTests(SetupTestCase):
                     self.assertTrue(any(line.startswith(f"✓ {tool}: asked ")
                                         for line in self.lines), (tool, msg, self.lines))
 
+    def test_remove_checks_list_for_unfamiliar_error(self):
+        for listing, code in (("other: /bin/trio mcp\ntrio-old  enabled", 0),
+                              ("trio: /old/path", 1), ("  trio  enabled", 1)):
+            with self.subTest(listing=listing):
+                self.write_bins(codex=self.script("localized",
+                    'if [ "$2" = list ]; then echo "' + listing + '"; exit 0; fi\n'
+                    'echo "inconnu ' + 'x' * 500 + '" >&2; exit 1'))
+                self.assertEqual(self.setup(remove=True), code)
+                if code:
+                    reason = next(x for x in self.lines if x.startswith("✗ codex: "))
+                    self.assertLessEqual(len(reason) - len("✗ codex: "), 200)
+
     def test_remove_reports_failing_mcp_remove(self):
         os.environ.update(FAKE_EXIT="1", FAKE_STDERR="first line\nboom:\x1b[31m cannot write\x07 config\n  ")
         self.assertEqual(self.setup(remove=True), 1, self.lines)
-        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual([t for t, args in self.calls() if args == ["mcp", "list"]],
+                         list(TOOL_ORDER))
         for tool in TOOL_ORDER:
             self.assertIn(f"✗ {tool}: boom:?[31m cannot write? config", self.lines)
             self.assertFalse(any(line.startswith(f"✓ {tool}: asked ") for line in self.lines))
@@ -634,6 +647,17 @@ class DoctorTests(SetupTestCase):
         self.assertEqual(len(self.crosses()), 13)   # all but found
         self.assertTrue(any(line.startswith("✗ claude signed in") and "not signed in" in line
                             for line in self.lines))
+
+    def test_doctor_accepts_symlinked_launcher(self):
+        repo = self.tmp / "checkout"
+        repo.mkdir()
+        (repo / "trio").symlink_to(REPO / "trio")
+        (repo / "skill").symlink_to(REPO / "skill")
+        self.addCleanup(setattr, setup_mod, "REPO", REPO)
+        setup_mod.REPO = repo
+        self.assertEqual(setup(repo, self.user_home, out=self.out), 0)
+        os.environ["FAKE_MCP_LIST"] = "1"
+        self.assertEqual(self.doctor(), 0, self.crosses())
 
     def test_doctor_fails_when_link_is_missing_or_wrong(self):
         self.assertEqual(self.setup(), 0, self.lines)

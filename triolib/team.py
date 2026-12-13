@@ -2,6 +2,7 @@
 from .adapters import get_adapter
 from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens, parse_tokens
 from .runner import NOTES_MARKER
+from .store import board_text
 
 RECIPES = {
     "lead": """\
@@ -91,14 +92,38 @@ def _subagent_line(n: int) -> str:
     return f"You may use up to {n} of your own subagents."
 
 
+BOARD_BYTES = 30_000
+
+
 def _board_line(message: dict) -> str:
     to = message.get("recipient")
     who = f"{message['sender']} → {to}" if to else message["sender"]
-    return f"[{who}] {message['body']}"
+    return board_text(f"[{who}] {message['body']}")  # also protect pre-existing rows
+
+
+def _omitted(count: int) -> str:
+    return f"({count} older message{'s' if count != 1 else ''} omitted)"
+
+
+def _board_lines(board: list, total: int) -> list[str]:
+    lines = []
+    remaining = BOARD_BYTES
+    for message in reversed(board):
+        line = _board_line(message)
+        omitted = total - len(lines) - 1
+        notice = _omitted(omitted) + "\n" if omitted else ""
+        size = len(line.encode()) + bool(lines)
+        if size + len(notice) > remaining:
+            break
+        lines.append(line)
+        remaining -= size
+    if total > len(lines):
+        lines.append(_omitted(total - len(lines)))
+    return lines[::-1] or ["(empty)"]
 
 
 def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
-          read_only=False, tool_note: str = "", structured: bool = False) -> str:
+          read_only=False, tool_note: str = "", structured: bool = False, board_total: int = 0) -> str:
     """A worker's prompt; `board` None means the board is not shown to this job."""
     budget = f"Budget: about {fmt_tokens(cap)} tokens for this job." if cap \
         else "Budget: no fixed limit."
@@ -113,7 +138,7 @@ def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
     if board is None:
         lines = ["(not shown for this job)"]
     else:
-        lines = [_board_line(m) for m in board] or ["(empty)"]
+        lines = _board_lines(board, board_total or len(board))
     last = (f'Your final message must be only the JSON object asked for: add no "{NOTES_MARKER}" '
             "section.") if structured else (
         f'End your final message with a section headed "{NOTES_MARKER}" '

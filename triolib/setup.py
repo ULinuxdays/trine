@@ -223,10 +223,14 @@ def _remove(repo: Path, home: Path, out) -> int:
     for tool, cmd in zip(TOOLS, unregister_commands(config)):
         if found[tool]:
             done, reason = _run(cmd)
-            if done or _NOT_REGISTERED.search(reason):
+            removed = done or _NOT_REGISTERED.search(reason)
+            if not removed:
+                listed, listing = _run([cmd[0], "mcp", "list"])
+                removed = listed and not re.search(r"(?m)^[ \t]*trio(?:[:\s]|$)", listing)
+            if removed:
                 out(f"✓ {tool}: asked {_bin(config, tool)} to remove the trio MCP server")
             else:
-                out(f"✗ {tool}: {reason}")
+                out(f"✗ {tool}: {reason[:200]}")
                 ok = False
         else:
             out(f"✗ {tool}: {_bin(config, tool)} not found; remove its trio MCP server yourself")
@@ -350,11 +354,10 @@ def doctor(home: Path, out=print) -> int:
 
     link = _link(home)
     if link.is_symlink():
-        target = Path(os.path.realpath(link))
-        if target == REPO / "trio":
+        if _links_to(link, REPO / "trio"):
             out(f"✓ link: {link} → this repo")
         else:
-            out(f"✗ link: {link} → {target}, not this repo")
+            out(f"✗ link: {link} → {os.path.realpath(link)}, not this repo")
             ok = False
     elif link.exists():
         out(f"✗ link: {link} is not a link")

@@ -179,6 +179,7 @@ class StartTests(JobsTestCase):
         self.assertIn("[user] note 24", prompt)
         self.assertIn("[user] note 05", prompt)
         self.assertNotIn("note 04", prompt)
+        self.assertIn("5 older messages omitted", prompt)
 
     def test_nul_never_reaches_a_prompt(self):
         self.jobs.start_run("lead")
@@ -317,6 +318,15 @@ class ReservationTests(JobsTestCase):
 
 
 class BriefSizeTests(JobsTestCase):
+    def test_multibyte_board_keeps_newest_whole_messages(self):
+        self.jobs.start_run("lead")
+        for i in range(20):
+            self.store.post("r1", "user", str(i).zfill(2) + "€" * 3998)
+        prompt = self.jobs.start("r1", "codex", "short")["prompt"]
+        self.assertIn("18 older messages omitted", prompt)
+        self.assertIn("18" + "€" * 3998 + "\n[user] 19" + "€" * 3998, prompt)
+        self.assertNotIn("17€", prompt)
+
     def test_the_built_brief_is_limited(self):
         self.jobs.start_run("lead")
         for i in range(20):
@@ -326,7 +336,8 @@ class BriefSizeTests(JobsTestCase):
             self.jobs.start("r1", "codex", task)
         self.assertRegex(str(e.exception),
                          r"^the brief for this job would be \d+ bytes \(limit 120000\); "
-                         r"shorten the task or put the details in a file$")
+                         r".+$")
+        self.assertNotIn("task", str(e.exception))
         self.assertGreater(int(str(e.exception).split()[7]), 120000)
         self.assertEqual(self.store.list_jobs("r1"), [])
         self.assertEqual(self.spawn.calls, [])
