@@ -10,6 +10,7 @@ from pathlib import Path
 from . import __version__, paths
 from .config import DEFAULTS, TOOLS, ConfigError, fmt_tokens, load_config, parse_tokens
 from .context import worker_context
+from .display import shown
 from .engine import run_mode
 from .jobs import Jobs, TrioError, usage_line, usage_period
 from .paths import StateError
@@ -21,19 +22,16 @@ EXIT_DONE, EXIT_STOPPED, EXIT_ERROR, EXIT_UNRESOLVED, EXIT_INTERRUPTED = 0, 1, 2
 CANNOT_CONTINUE = ("this run cannot be continued from the terminal: "
                    "start it again with a higher --cap")
 
-_UNSHOWN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # control characters but \t and \n
-_TERMINAL_FORMAT = re.compile("[\u2028-\u202e\u2066-\u2069]")
 
-
-def shown(text, *, terminal=True) -> str:
-    """Strip CR and mask controls except LF and tab. On terminals also mask
-    Unicode line separators and bidirectional overrides, embeddings and isolates."""
-    clean = _UNSHOWN.sub("?", str(text).replace("\r", ""))
-    return _TERMINAL_FORMAT.sub("?", clean) if terminal else clean
+def _is_terminal(stream) -> bool:
+    try:
+        return stream is not None and stream.isatty()
+    except (ValueError, OSError):
+        return False
 
 
 def _stdout(text) -> str:
-    return shown(text, terminal=sys.stdout.isatty())
+    return shown(text, terminal=_is_terminal(sys.stdout))
 
 
 def say(line) -> None:
@@ -80,8 +78,10 @@ def _silence_stdout() -> None:
 
 
 def _complain(line) -> None:
+    if sys.stderr is None:
+        return
     try:
-        clean = shown(line, terminal=sys.stderr.isatty()).replace("\n", " ")
+        clean = shown(line, terminal=_is_terminal(sys.stderr)).replace("\n", " ")
         print(clean, file=sys.stderr, flush=True)
     except OSError:
         _silence(sys.stderr)
@@ -401,7 +401,8 @@ def main(argv: "list[str] | None" = None) -> int:
         _replace_unencodable(stream)
     try:
         code = _dispatch(argv)
-        sys.stdout.flush()   # so a closed pipe shows up here, not as noise at exit
+        if sys.stdout is not None:
+            sys.stdout.flush()   # so a closed pipe shows up here, not as noise at exit
         return code
     except StateError as e:
         _complain(f"trio: {e}")

@@ -1488,6 +1488,34 @@ class ProcessTests(RunnerTestCase):
         self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
         self.assertEqual(json.loads(self.fake_log.read_text())["pythonpath"], str(self.work))
 
+    def test_spawn_runner_drops_job_marker(self):
+        for marker in (None, "", "j42"):
+            with self.subTest(marker=marker), mock.patch.dict(os.environ, clear=True), \
+                    mock.patch.object(subprocess, "Popen") as popen, \
+                    mock.patch("triolib.context.wait_for_cmdline"):
+                restore_env("TRIO_JOB", marker)
+                spawn_runner("j1")
+                self.assertNotIn("TRIO_JOB", popen.call_args.kwargs["env"])
+
+    def test_nested_job_survives_parent_cleanup(self):
+        self.collect_fake_children()
+        self.config(top="max_depth = 2\n")
+        self.run_row = Jobs(store=self.store).start_run("lead", cwd=self.work)
+        release = self.tmp / "release"
+        self.replies({"match": "start child", "delegate": "child task"},
+                     {"match": "child task", "wait_for": str(release)})
+        parent = self.job(prompt="start child")
+        pid = self.start_runner(parent)
+        self.assertTrue(wait_for(lambda: not pid_alive(pid), 15))
+        self.assertEqual(self.get(parent)["status"], "done", self.get(parent)["error"])
+        child, tool = self.child_pids()
+        self.assertEqual(self.get("j2")["pid"], child)
+        self.assertTrue(pid_alive(child))
+        self.assertIn(tool, self.fakes_alive())
+        release.touch()
+        self.assertTrue(wait_for(lambda: not pid_alive(child), 5))
+        self.assertEqual(self.get("j2")["status"], "done")
+
     def test_spawn_runner(self):
         j = self.job()
         pid = self.start_runner(j)

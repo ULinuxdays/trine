@@ -82,6 +82,11 @@ class SetupTestCase(TrioTestCase):
 
 
 class CommandTests(SetupTestCase):
+    def test_shared_output_cleaning(self):
+        from triolib import cli
+        self.assertIs(cli.shown, setup_mod.shown)
+        self.assertEqual(setup_mod._clean_line(" a\r\nb\t\x1b\u202ec "), "a b\t?\u202ec")
+
     CONFIG = {"tools": {"claude": {"bin": "/b/claude"}, "codex": {"bin": "/b/codex"},
                         "antigravity": {"bin": "/b/agy"}}}
 
@@ -482,6 +487,13 @@ class DoctorTests(SetupTestCase):
     def crosses(self):
         return [line for line in self.lines if line.startswith("✗ ")]
 
+    def test_relative_path_entries_are_ignored(self):
+        self.write_bins(codex="codex")
+        os.environ["PATH"] = os.path.relpath(FAKES)
+        self.assertEqual(self.doctor(), 1)
+        self.assertIn("✗ codex found: codex not found", self.lines)
+        self.assertNotIn("codex", {tool for tool, _ in self.calls()})
+
     def test_doctor_does_not_create_the_state_folder(self):
         self.assertEqual(self.setup(), 0, self.lines)
         os.environ["FAKE_MCP_LIST"] = "1"
@@ -800,6 +812,16 @@ class SkillTests(SetupTestCase):
 
 
 class ReadmeTests(SetupTestCase):
+    def test_readme_config_and_job_limits(self):
+        text = " ".join((REPO / "README.md").read_text().split())
+        for sentence in (
+                "trio rejects unknown config keys and names the offending key in the error line.",
+                "A dead runner can leave a job `running` for up to about 15 seconds "
+                "before trio marks it `failed`.",
+                "Claude jobs run with background commands switched off."):
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, text)
+
     def test_readme(self):
         text = (REPO / "README.md").read_text()
         self.assertLess(len(text.splitlines()), 115)
@@ -870,25 +892,31 @@ class ReadmeTests(SetupTestCase):
         self.assertNotIn("The first Claude job after about an hour", text)
         spend = " ".join(text.split("## Spend levels")[1].split("\n## ")[0].split())
         self.assertTrue(spend.endswith(
-            "Set `skills = true` under `[spend.<level>]` to give them back. `day_ceiling` in "
-            "the config sets a ceiling for all runs of a day together (0, the default, means "
-            "none): once the day's total reaches it no run or job starts until midnight; jobs "
-            "already running finish. Codex reports usage only at a job's end: one stopped "
-            "earlier counts as its cap or, if larger, its prompt's estimate."), spend)
+            "Set `skills = true` under `[spend.<level>]` to give them back. Set `day_ceiling` in "
+            "the config for all runs combined (default 0 for none). At the daily cap, jobs finish "
+            "but no job or run starts until midnight. Codex reports usage only at turn end. A Codex "
+            "job stopped before it has reported any usage counts as its cap or, if larger, its "
+            "prompt's estimate."), spend)
         self.assertIn("trio cap r7 2M         # raise the ceiling of a run an agent is still "
                       "driving (0 for none)", text)
         for line in (
                 "- A `trio run` that stops at its ceiling cannot be continued: start it again "
                 "with a higher `--cap`. `trio cap` is for a run an agent inside a tool is still "
                 "driving.",
-                "- A run driven from inside a tool is never marked done: `trio status` shows it "
-                "`idle` once its jobs have finished.",
+                "- After all jobs finish, `trio status` shows a run driven inside a tool "
+                "as `idle`, never `done`.",
                 "- Workers are kept from starting teams by their environment and their place in "
                 "the process tree; a worker that detaches itself from both is not caught."):
             self.assertIn(line, limits)
 
 
 class DesignDocTests(SetupTestCase):
+    def test_file_list_includes_cleanup_and_answer_format(self):
+        text = (REPO / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
+        files = text.split("## Files to create")[1].split("```")[1]
+        for name in ("leftovers", "answer_format"):
+            self.assertRegex(files, rf"triolib/{name}\.py +\S")
+
     def test_real_tool_findings_are_wrapped(self):
         text = (REPO / "docs" / "superpowers" / "specs" / "2026-12-11-trio-design.md").read_text()
         section = text.split("### Real-tool findings", 1)[1].split("\n## ", 1)[0]

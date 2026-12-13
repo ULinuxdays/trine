@@ -382,6 +382,8 @@ restriction on `delegate`.
   triolib/store.py          sqlite: runs, jobs, messages, usage
   triolib/adapters/{base,claude,codex,agy}.py
   triolib/runner.py         detached per-job process
+  triolib/leftovers.py      stops processes still carrying a finished job's marker
+  triolib/answer_format.py  requests, extracts and checks JSON answers
   triolib/team.py           modes, spend levels, briefs, step engine, limits
   triolib/mcp_server.py     stdio MCP server and its tools
   triolib/cli.py            run / status / log / stop / cap / usage / mcp / setup / doctor

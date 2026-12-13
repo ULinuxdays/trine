@@ -619,6 +619,27 @@ class OutputAndFolderTests(CliTestCase):
 
 
 class ClosedPipeTests(CliTestCase):
+    def test_missing_stdout_finishes_run(self):
+        with contextlib.redirect_stdout(None):
+            self.assertEqual(main(["run", "--mode", "pair", "write hello"]), cli.EXIT_DONE)
+        store = self.store()
+        self.assertEqual(store.get_run("r1")["status"], "done")
+        self.assertEqual([j["status"] for j in store.list_jobs("r1")], ["done", "done"])
+
+    def test_missing_stderr_keeps_error_status(self):
+        with contextlib.redirect_stderr(None), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["log", "j99"]), cli.EXIT_ERROR)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_isatty_errors_treat_output_as_a_pipe(self):
+        for error in (ValueError, OSError):
+            stream = io.StringIO()
+            with mock.patch.object(stream, "isatty", side_effect=error), \
+                    contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+                cli.say("a\u2028b")
+                cli._complain("c\u2028d")
+            self.assertEqual(stream.getvalue(), "a\u2028b\nc\u2028d\n")
+
     def test_run_into_a_closed_pipe_stops_quietly(self):
         proc = subprocess.Popen([str(TRIO), "run", "--mode", "pair", "write hello"],
                                 cwd=self.work, env=self.env(FAKE_DELAY="1"),

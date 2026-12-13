@@ -207,7 +207,7 @@ class Jobs:
 
         job = self._launch(run_id, task, fields)
         if note:
-            job["note"] = f"{note}; using {job['tier']}"
+            job["note"] = f"{note}; " + job.get("note", f"using {job['tier']}")
         return job
 
     def reply(self, job_id, message, schema=None) -> dict:
@@ -249,8 +249,8 @@ class Jobs:
                 check()
             run, cap = self._admit(run_id, text)
             built = fields(run, cap)
-            top = get_adapter(built["tool"]).top_tier
-            built["tier"] = min(built["tier"], top, key=TIERS.index)
+            requested = built["tier"]
+            built["tier"] = team.tool_tier(built["tool"], requested)
             # A command-line argument cannot hold NUL: one in a task, an answer or a note
             # would make the job unstartable.
             built["prompt"] = built["prompt"].replace("\x00", "")
@@ -268,7 +268,10 @@ class Jobs:
                                   error=f"cannot start runner: {e.strerror or e}")
             raise TrioError(f"cannot start a runner for job {job['id']}: {e.strerror or e}")
         self.store.update_job(job["id"], pid=pid)
-        return self.store.get_job(job["id"])
+        job = self.store.get_job(job["id"])
+        if requested != job["tier"]:
+            job["note"] = f"tier {requested} is above the {job['tool']} limit; using {job['tier']}"
+        return job
 
     def _admit(self, run_id, text) -> tuple:
         """Checks 2-5 of the refusal order, the day ceiling after the task size; returns the

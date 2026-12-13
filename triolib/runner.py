@@ -182,6 +182,7 @@ def resolve_program(program: str) -> "str | None":
 def spawn_runner(job_id: str, program: str = "") -> int:
     command = runner_command(str(job_id), Path(__file__).resolve().parent.parent)
     env = dict(os.environ, TRIO_PROGRAM=program)
+    env.pop("TRIO_JOB", None)   # the parent must not reap this runner as a leftover
     env.pop("TRIO_OWN_PYTHONPATH", None)
     if "TRIO_HOME" in env:
         env["TRIO_HOME"] = str(paths.state_home())

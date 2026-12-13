@@ -157,6 +157,13 @@ class StartTests(JobsTestCase):
                     self.assertEqual(shown["tier"], chosen)
                     self.finish(job["id"])
 
+    def test_tool_limit_alone_gives_a_note(self):
+        run = self.jobs.start_run("lead", spend="max")
+        job = self.jobs.start(run["id"], "agy", "plan", role="manager")
+        self.assertEqual(job["tier"], "high")
+        self.assertIn("antigravity", job["note"])
+        self.assertTrue(job["note"].endswith("using high"), job["note"])
+
     def test_tier_note_uses_tool_limit(self):
         run = self.jobs.start_run("lead", spend="high")
         job = self.jobs.start(run["id"], "agy", "plan", role="manager", tier="max")

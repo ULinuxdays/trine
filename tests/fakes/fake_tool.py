@@ -19,6 +19,8 @@ denied_actions, exit 0, the headless notice on stderr) and answer normally on a 
 FAKE_EXIT says (FAKE_STDERR is still written), so FAKE_EXIT reaches only the calls that answer.
 """
 import fcntl
+import io
+from pathlib import Path
 import json
 import os
 import select
@@ -204,6 +206,30 @@ def mcp(tool, args):
                 print(listing(tool, words))
 
 
+def delegate(task):
+    """Play a tool calling its trio server, waiting until the delegated tool starts."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from triolib.mcp_server import serve
+
+    args = {"run": os.environ["TRIO_RUN"], "tool": "codex", "task": task}
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "delegate", "arguments": args}}
+    output = io.BytesIO()
+    serve(io.BytesIO(json.dumps(msg).encode()), output)
+    result = json.loads(output.getvalue())["result"]
+    if result["isError"]:
+        raise RuntimeError(result)
+    wait_for_file(os.environ["FAKE_LOG"] + ".children")
+
+
+def wait_for_file(path):
+    deadline = time.monotonic() + 10
+    while not os.path.exists(path):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(path)
+        time.sleep(0.02)
+
+
 def main(tool, args):
     log_call(tool, args)
     if os.environ.get("FAKE_STDERR"):
@@ -264,6 +290,13 @@ def main(tool, args):
              os.environ["FAKE_GRANDCHILD"], "fake-grandchild"],
             stdin=subprocess.DEVNULL, start_new_session=True, env=env)
         record_child(child)
+
+    if not fixture and reply.get("delegate"):
+        delegate(reply["delegate"])
+    if not fixture and reply.get("wait_for"):
+        with open(os.environ["FAKE_LOG"] + ".children", "a") as f:
+            print(os.getppid(), os.getpid(), sep="\n", file=f)
+        wait_for_file(reply["wait_for"])
 
     delay = float(os.environ.get("FAKE_DELAY") or 0)
     for line in lines:

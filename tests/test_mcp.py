@@ -507,6 +507,20 @@ class WorkerTests(McpTestCase):
 
 
 class BoardTests(McpTestCase):
+    def test_old_board_row_is_one_line_everywhere(self):
+        self.ok("team_start", {"mode": "lead"})
+        # Bypass post(), which cleans a new message before storing it.
+        self.store.conn.execute(
+            "INSERT INTO messages (run_id, sender, body, created) VALUES (?, ?, ?, ?)",
+            ("r1", "user", "  a\r\nb\x1bc\x85d\u2028e  ", time.time()))
+        self.ok("delegate", {"run": "r1", "tool": "claude", "task": "do x"})
+        self.assertIn("[user] a b c d e", self.store.get_job("j1")["prompt"].splitlines())
+        for name, args, key in (("board_read", {"run": "r1"}, "messages"),
+                                ("wait", {"jobs": ["j1"], "seconds": 0}, "board")):
+            with self.subTest(name=name):
+                [message] = json.loads(self.ok(name, args))[key]
+                self.assertEqual(message["body"], "a b c d e")
+
     def test_since_limit(self):
         self.ok("team_start", {"mode": "lead"})
         for value in (10**20, 1e300, 10**400):
@@ -705,6 +719,16 @@ class ConfigReloadTests(McpTestCase):
                                       "the last config that loaded is still in use"})
         self.assertFalse(fixed["isError"])
         self.assertEqual(len(fixed["content"]), 1)
+
+    def test_repaired_state_folder(self):
+        blocked = self.tmp / "blocked"
+        blocked.touch()
+        with mock.patch.dict(os.environ, TRIO_HOME=str(blocked)):
+            bad, fixed = self.session(None, blocked.unlink, name="status")
+        self.assertTrue(bad["isError"])
+        self.assertIn("state folder", bad["content"][0]["text"])
+        self.assertFalse(fixed["isError"], fixed)
+        self.assertTrue(blocked.is_dir())
 
     def test_initially_broken(self):
         self.rewrite("wait_seconds = -1")

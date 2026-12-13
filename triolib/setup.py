@@ -13,13 +13,14 @@ import subprocess
 from pathlib import Path
 
 from .config import DEFAULT_CONFIG_TOML, TOOLS, ConfigError, load_config
+from .display import shown
 from .paths import config_path, state_home
+from .runner import resolve_program
 
 TIMEOUT = 30
 REPO = Path(__file__).resolve().parent.parent
 SIGN_IN = {"claude": ["auth", "status"], "codex": ["login", "status"],
            "antigravity": ["usage"]}
-_UNSHOWN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # control characters but \t and \n
 _NOT_REGISTERED = re.compile(
     r"\b(?:not\s+registered|no\s+such\s+server|already\s+removed"
     r"|does\s+not\s+exist|not\s+configured)\b"
@@ -30,7 +31,7 @@ _NOT_REGISTERED = re.compile(
 
 
 def _clean_line(text: str) -> str:
-    return _UNSHOWN.sub("?", text.replace("\r", "")).replace("\n", " ").strip()
+    return shown(text, terminal=False).replace("\n", " ").strip()
 
 
 def _bin(config: dict, tool: str) -> str:
@@ -119,8 +120,8 @@ def _same_file_text(a: Path, b: Path) -> bool:
         return False
 
 
-def _found(config: dict) -> dict[str, bool]:
-    return {tool: shutil.which(_bin(config, tool)) is not None for tool in TOOLS}
+def _found(config: dict) -> dict[str, str | None]:
+    return {tool: resolve_program(_bin(config, tool)) for tool in TOOLS}
 
 
 def setup(repo: Path, home: Path, remove: bool = False, out=print) -> int:
@@ -326,13 +327,13 @@ def doctor(home: Path, out=print) -> int:
 
     found = _found(config)
     for tool in TOOLS:
-        b = _bin(config, tool)
-        if not found[tool]:
-            check(tool, "found", False, f"{b} not found")
+        b = found[tool]
+        if not b:
+            check(tool, "found", False, f"{_bin(config, tool)} not found")
             for name in ("version", "signed in", "trio registered", "skill installed"):
                 check(tool, name, False, "not checked")
             continue
-        check(tool, "found", True, shutil.which(b))
+        check(tool, "found", True, b)
         done, text = _run([b, "--version"])
         first = _clean_line(text.replace("\r", "").strip().splitlines()[0]) if text.strip() else ""
         check(tool, "version", done, first)

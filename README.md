@@ -15,8 +15,9 @@ trio doctor      # checks each tool (found, version, signed in, trio registered,
                  # and the ~/.local/bin/trio link; exits non-zero on any problem
 ```
 
-`setup` creates `~/.config/trio/config.toml` if missing and prints each change. Open sessions
-reload edits on the next trio call. State and logs live in `~/.local/state/trio`.
+`setup` prints each change and creates `~/.config/trio/config.toml` if missing.
+trio rejects unknown config keys and names the offending key in the error line.
+Open sessions reload edits on the next trio call. State and logs live in `~/.local/state/trio`.
 
 ## From the terminal
 
@@ -77,17 +78,16 @@ tokens. Edit the levels in the config. With skills off, jobs on Claude and Antig
 without your skills and slash commands, which about halves what a Claude job costs to start
 (roughly 14k to 7k tokens). Set `skills = true` under `[spend.<level>]` to give them back.
 
-`day_ceiling` in the config sets a ceiling for all runs of a day together (0, the
-default, means none): once the day's total reaches it no run or job starts until
-midnight; jobs already running finish. Codex reports usage only at a job's end:
-one stopped earlier counts as its cap or, if larger, its prompt's estimate.
+Set `day_ceiling` in the config for all runs combined (default 0 for none). At the daily cap,
+jobs finish but no job or run starts until midnight. Codex reports usage only at turn end. A Codex
+job stopped before it has reported any usage counts as its cap or, if larger, its prompt's estimate.
 
 ## Known limits
 
-- Inside a tool, the manager's own tokens are not metered or controlled by trio: only the
-  jobs it hands out are. Its effort level is whatever you set in that tool.
+- Inside a tool, trio meters and limits only delegated jobs. You set the manager's effort there.
 - Workers share a folder. trio asks the manager to split files among them but doesn't enforce it.
 - A job over its budget is stopped only as promptly as its tool reports usage.
+- Claude jobs run with background commands switched off.
 - A Claude job costs about 18k tokens more when no job like it ran in the last hour or so: Claude
   Code writes its prompt cache then, and trio counts cache writes. A job with another answer
   format pays it separately, so a `lead` manager uses one format for its plan and its reviews.
@@ -97,8 +97,8 @@ one stopped earlier counts as its cap or, if larger, its prompt's estimate.
   Antigravity's own settings, for example `command(pytest)` under `permissions.allow`.
 - A `trio run` that stops at its ceiling cannot be continued: start it again with a higher
   `--cap`. `trio cap` is for a run an agent inside a tool is still driving.
-- A run driven from inside a tool is never marked done: `trio status` shows it `idle` once
-  its jobs have finished.
+- After all jobs finish, `trio status` shows a run driven inside a tool as `idle`, never `done`.
+- A dead runner can leave a job `running` for up to about 15 seconds before trio marks it `failed`.
 - Workers are kept from starting teams by their environment and their place in the process
   tree; a worker that detaches itself from both is not caught.
 - When a job ends, trio also stops whatever the tool started that still carries the job's

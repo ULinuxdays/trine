@@ -17,7 +17,7 @@ from .context import runner_ancestors, worker_context
 from .jobs import MAX_BRIEF_BYTES, Jobs, TrioError, usage_line
 from .paths import StateError, config_path
 from .runner import NOTES_MARKER, answer_without_notes, claimed_depth, short_error
-from .store import ACTIVE, MAX_ID
+from .store import ACTIVE, MAX_ID, board_text
 from .team import role_sheet, seats
 
 # Capability probes (Codex sends resources/list): answered with nothing to offer, at any depth.
@@ -212,7 +212,7 @@ def _run_for(jobs, ctx, args) -> dict:
 
 
 def _board(messages: list) -> list:
-    return [{"id": m["id"], "sender": m["sender"], "to": m["recipient"], "body": m["body"]}
+    return [{"id": m["id"], "sender": m["sender"], "to": m["recipient"], "body": board_text(m["body"])}
             for m in messages]
 
 
@@ -433,6 +433,7 @@ class _ConfigWatch:
                 if self.jobs is None:
                     print(f"trio mcp: {e}", file=sys.stderr)
                 self.jobs = _Unavailable(e)
+                return   # retry on the next call even if the config is unchanged
         self.stamp = stamp
 
 

@@ -1,6 +1,6 @@
 """Team settings: who manages, who works, at what tiers; the role sheet and worker briefs."""
 from .adapters import get_adapter
-from .config import TOOLS, ConfigError, canonical_tool, fmt_tokens, parse_tokens
+from .config import TIERS, TOOLS, ConfigError, canonical_tool, fmt_tokens, parse_tokens
 from .runner import NOTES_MARKER
 from .store import board_text
 
@@ -161,6 +161,17 @@ def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
     return "\n\n".join(parts)
 
 
+def tool_tier(tool: str, tier: str) -> str:
+    return min(tier, get_adapter(tool).top_tier, key=TIERS.index)
+
+
+def _show_tiers(tools, tier):
+    limits = [tool_tier(tool, tier) for tool in tools]
+    if len(set(limits)) == 1:
+        return f"{', '.join(tools)} (tiers up to {limits[0]})"
+    return ", ".join(f"{tool} (tiers up to {limit})" for tool, limit in zip(tools, limits))
+
+
 def role_sheet(run: dict, skills: bool = True) -> str:
     n = run["subagents"]
     subagents = "any" if n < 0 else "none" if n == 0 else f"up to {n}"
@@ -168,8 +179,8 @@ def role_sheet(run: dict, skills: bool = True) -> str:
     return "\n".join([
         f"trio run {run['id']}",
         f"mode: {run['mode']} (flow {run['flow']}) · spend: {run['spend']} · ceiling: {ceiling}",
-        f"manager: {run['manager']} (tiers up to {run['manager_tier']})",
-        f"workers: {', '.join(run['workers'])} (tiers up to {run['worker_tier']})",
+        f"manager: {_show_tiers([run['manager']], run['manager_tier'])}",
+        f"workers: {_show_tiers(run['workers'], run['worker_tier'])}",
         f"subagents per job: {subagents}",
         f"skills in jobs: {'on' if skills else 'off'}",
         f"review rounds: {run['review_rounds']}",

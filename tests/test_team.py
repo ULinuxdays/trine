@@ -276,6 +276,12 @@ class BriefTests(TrioTestCase):
 
 
 class RoleSheetTests(TrioTestCase):
+    def test_tool_limits(self):
+        sheet = role_sheet(dict(RUN, manager="antigravity", manager_tier="max",
+                                workers=["codex", "antigravity"], worker_tier="xhigh"))
+        self.assertIn("manager: antigravity (tiers up to high)", sheet)
+        self.assertIn("workers: codex (tiers up to xhigh), antigravity (tiers up to high)", sheet)
+
     def test_contents(self):
         sheet = role_sheet(RUN)
         for want in ("r3", "codex", "antigravity", "low", "300k",
