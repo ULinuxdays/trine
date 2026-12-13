@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+import os
+import sys
+
+fake = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_tool.py")
+os.execv(sys.executable, [sys.executable, fake, "codex"] + sys.argv[1:])
