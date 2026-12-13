@@ -9,6 +9,9 @@ from triolib.config import MAX_TOKENS
 from triolib.usage import Usage
 
 SCHEMA = {"type": "object", "properties": {"filename": {"type": "string"}}}
+NOTE = ('Your final message must be one JSON object that matches this JSON Schema. '
+        'Give only the object: no code fence and no other text.\n'
+        '{"type":"object","properties":{"filename":{"type":"string"}}}')
 FORBIDDEN = ("--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
              "bypassPermissions", "danger-full-access")
 AGY_NOTE = ("This job cannot run shell commands or use tools that need approval: one attempt "
@@ -30,6 +33,13 @@ class FixtureTests(unittest.TestCase):
     def test_default_environment_is_read_only(self):
         with self.assertRaises(TypeError):
             get_adapter("codex").env["TEST"] = "value"
+
+    def test_claude_live_text_after_error_and_init(self):
+        state = feed("claude", {"type": "result", "is_error": True, "result": "boom"},
+                     {"type": "system", "subtype": "init"},
+                     {"type": "assistant", "message": {"content": [
+                         {"type": "text", "text": "partial"}]}})
+        self.assertEqual(state.text, "partial")
 
     def test_claude_empty_success_cannot_restore_error(self):
         state = feed("claude", {"type": "result", "is_error": True, "result": "boom"},
@@ -77,7 +87,7 @@ class FixtureTests(unittest.TestCase):
         state = feed("claude", first, message)
         self.assertFalse(state.finished)
         self.assertEqual(state.usage, Usage(55))
-        self.assertEqual((state.text, state.error), ("", "progress"))
+        self.assertEqual((state.text, state.error), ("still working", "progress"))
         last = {"type": "result", "session_id": "b", "result": "done",
                 "usage": {"input_tokens": 20, "output_tokens": 10}}
         state = feed("claude", first, message, last, {"type": "result", "result": "",
@@ -425,7 +435,7 @@ class CommandTests(unittest.TestCase):
 
     def resumed(self):
         return JobSpec("check", "low", True, session_id="SID", schema=SCHEMA,
-                       schema_file="/tmp/s.json", model="M")
+                       model="M")
 
     def test_claude(self):
         a = get_adapter("claude")
@@ -446,7 +456,11 @@ class CommandTests(unittest.TestCase):
             "codex", "exec", "resume", "SID", "--json", "--skip-git-repo-check",
             "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"',
             "-c", "model_reasoning_effort=low", "-m", "M",
-            "--output-schema", "/tmp/s.json", "check"])
+            "check\n\n" + NOTE])
+        first = a.command("codex", self.doing(schema=SCHEMA))
+        self.assertNotIn("--output-schema", first)
+        self.assertEqual(first[-1], "do it\n\n" + NOTE)
+        self.assertEqual(a.command("codex", self.doing(session_id="S"))[-1], "do it")
 
     def test_antigravity(self):
         a = get_adapter("antigravity")
@@ -469,7 +483,7 @@ class CommandTests(unittest.TestCase):
                 self.assertNotIn(flag, on)
                 self.assertEqual([w for w in off if w != flag], on)
         c = get_adapter("codex")
-        for extra in ({}, {"session_id": "S", "schema": SCHEMA, "schema_file": "f"}):
+        for extra in ({}, {"session_id": "S", "schema": SCHEMA}):
             self.assertEqual(c.command("bin", JobSpec("p", "low", False, **extra)),
                              c.command("bin", JobSpec("p", "low", False, skills=False, **extra)))
         self.assertIs(JobSpec("p", "low", False).skills, True)
@@ -478,10 +492,11 @@ class CommandTests(unittest.TestCase):
         for tool in ("claude", "codex", "antigravity"):
             a = get_adapter(tool)
             for spec in (JobSpec("-rf", "max", False), JobSpec("-rf", "low", True,
-                         session_id="S", schema=SCHEMA, schema_file="f", model="m"),
+                         session_id="S", schema=SCHEMA, model="m"),
                          JobSpec("-rf", "low", True, skills=False)):
                 cmd = a.command("bin", spec)
-                self.assertIn("\n-rf", cmd)
+                suffix = "\n\n" + NOTE if tool == "codex" and spec.schema else ""
+                self.assertIn("\n-rf" + suffix, cmd)
                 self.assertNotIn("-rf", cmd)
                 self.assertFalse([w for w in cmd for f in FORBIDDEN if f in w])
 
@@ -500,6 +515,7 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(get_adapter("claude").cumulative)
         self.assertFalse(get_adapter("antigravity").cumulative)
         for tool in ("claude", "codex", "antigravity"):
+            self.assertEqual(get_adapter(tool).prompt_format, tool == "codex")
             self.assertFalse(hasattr(get_adapter(tool), "live_usage"), tool)
 
     def test_read_only_note(self):

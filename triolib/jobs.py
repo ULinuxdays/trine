@@ -6,7 +6,7 @@ import time
 
 from . import paths, team
 from .adapters import get_adapter
-from .config import TIERS, TOOLS, canonical_tool, fmt_tokens, load_config, parse_tokens
+from .config import TIERS, TOOLS, ConfigError, canonical_tool, fmt_tokens, load_config, parse_tokens
 from .context import is_runner
 from .leftovers import kill_leftovers
 from .runner import EXIT_GRACE_SECONDS, GRACE_SECONDS, resolve_program, spawn_runner
@@ -320,8 +320,19 @@ class Jobs:
 
     def _recent_heartbeat(self, job: dict) -> bool:
         now = time.time()
-        start = job["started"] if job["started"] is not None else job["created"]
-        limit = self.config["job_timeout_minutes"] * 60 + GRACE_SECONDS + EXIT_GRACE_SECONDS
+        start = job["started"]
+        if not isinstance(start, (int, float)):
+            start = job["created"]
+            if not isinstance(start, (int, float)):
+                return False
+        minutes = self.config["job_timeout_minutes"]
+        try:
+            if paths.config_path().exists():
+                minutes = max(minutes, load_config()["job_timeout_minutes"])
+        except (ConfigError, OSError):
+            pass   # keep the loaded limit
+        # Allow a further minute for startup and writing the final job record.
+        limit = minutes * 60 + GRACE_SECONDS + EXIT_GRACE_SECONDS + 60
         if now - start > limit:
             return False   # even a leftover tool could keep touching the file
         try:

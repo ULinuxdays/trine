@@ -233,7 +233,6 @@ class PathTests(TrioTestCase):
         self.assertEqual(paths.log_path("j1"), self.home / "logs" / "j1.log")
         self.assertTrue((self.home / "logs").is_dir())
         self.assertEqual(paths.err_path("j1").name, "j1.err")
-        self.assertEqual(paths.schema_path("j1").name, "j1.schema.json")
 
     def test_new_state_and_logs_folders_are_private(self):
         paths.log_path("j1")

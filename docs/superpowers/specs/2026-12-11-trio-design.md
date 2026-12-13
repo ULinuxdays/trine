@@ -61,7 +61,7 @@ schema-shaped answer, and reported token usage.
 | Doing role | `--permission-mode auto` | `-s workspace-write -c approval_policy="never"` | `--mode auto` |
 | Checking role | `--permission-mode plan` | `-s read-only` | `--mode plan` |
 | Resume | `--resume <session_id>` | `codex exec resume <thread_id> …` (no `-s`/`-C`; use `-c sandbox_mode=…` and the process cwd) | `--conversation <conversation_id>` |
-| Schema | `--json-schema '<json>'` → `result.structured_output` | `--output-schema <file>` → final `agent_message` text is the JSON | `--json-schema '<json>'` → `result.structured_output` |
+| Schema | `--json-schema '<json>'` → `result.structured_output` | The format is added to the prompt. Trio takes the JSON object from the final message, checks it, and asks once more if it is missing or wrong. | `--json-schema '<json>'` → `result.structured_output` |
 | Session id | `result.session_id` | `thread.started.thread_id` | `init.conversation_id` |
 | Final text | `result.result` | last `item.completed` with `item.type == "agent_message"` | `result.response` |
 | Usage arrives | per assistant message (partial output count) and in `result.usage` | only in `turn.completed` (end of turn) | per finished `agent_response` step (live) and in `result.usage` |
@@ -85,6 +85,9 @@ Consequences for the build:
 
 ### Real-tool findings (2026-12-11, trio installed, low spend)
 
+- **Codex prompt cache:** With `--output-schema`, Codex used 12120 fresh input
+  tokens and read none from cache, even on an immediate repeat. With the
+  format in the prompt it used 2627 fresh tokens and read 9472 from cache.
 - **All four modes ran to `done`**, each under the 300k low ceiling: `pair`
   29k tokens in 18 s, `lead` 76k in 39 s, `relay` 40k in 84 s, `council` 43k
   in 52 s. One trivial job costs about 3k (Codex), 3k to 15k (Antigravity) or
@@ -327,7 +330,10 @@ restriction on `delegate`.
   tool and about once a second until the job ends. If the runner is missing
   from `/proc`, allow 15 seconds from the last heartbeat or job start before
   declaring it gone. Ignore heartbeats more than two seconds in the future
-  or after the job's time limit plus the stop and exit grace periods.
+  or after the larger of the loaded and current time limits plus the stop
+  and exit grace periods and 60 seconds. Lowering `job_timeout_minutes`
+  while a job runs can end it at the lowered limit if its runner is hidden
+  from `/proc`.
   A stop request for a live runner hidden from `/proc` goes through
   `logs/<job>.cancel`. Both files are removed at the end.
   If the runner has just died, `cancel` can leave the job showing `running`
@@ -395,7 +401,7 @@ restriction on `delegate`.
 1. Create the repo and commit this design.
 2. **Probe the three tools** with one trivial headless call each at the lowest
    effort; save the raw output as test fixtures. Confirms: JSON shape, usage
-   fields, session resume, effort/model/schema flags, permission flags, and
+   fields, session resume, effort and model flags, answer formats, permissions, and
    whether a headless worker can call MCP tools. Update the design with what
    comes back.
 3. Write the task-by-task build plan from the updated design.

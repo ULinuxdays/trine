@@ -133,6 +133,19 @@ class RunTests(CliTestCase):
         self.ok("stop", "r1")
         self.assertEqual(self.ok("status", "r1").splitlines()[0].split(" · ")[3], "stopped")
 
+    def test_pair_fenced_verdict(self):
+        replies = [{"match": "Check this work", "text": "```json\n" + CHECK_REPLY["text"] + "\n```"},
+                   DOER_REPLY]
+        out = self.ok("run", "--mode", "pair", "write hello", FAKE_REPLIES=json.dumps(replies))
+        self.assertIn("done · used", out)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_pair_junk_twice(self):
+        replies = [{"match": "Check this work", "text": "junk"}, DOER_REPLY, {"text": "junk"}]
+        out = self.trio("run", "--mode", "pair", "write hello", FAKE_REPLIES=json.dumps(replies))
+        self.assertIn("checker returned no verdict", out.stdout)
+        self.assertEqual([c["tool"] for c in self.calls()], ["claude", "codex", "codex"])
+
     def test_pair_run_then_status_log_and_stop(self):
         out = self.trio("run", "--mode", "pair", "--spend", "low", "write hello")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)

@@ -206,14 +206,18 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(call["env"]["TRIO_DEPTH"], "1")
         self.assertEqual(call["env"]["TRIO_HOME"], str(self.home))
 
-    def test_relative_state_home_gives_codex_an_absolute_schema(self):
+    def test_relative_state_home_gives_codex_absolute_paths(self):
         os.environ["TRIO_HOME"] = os.path.relpath(self.home)
+        self.replies({"text": "{}"})
         j = self.job(tool="codex", schema={"type": "object"})
-        self.assertEqual(run_job(j), "done")
-        args = json.loads(self.fake_log.read_text())["argv"]
-        schema = Path(args[args.index("--output-schema") + 1])
-        self.assertTrue(schema.is_absolute())
-        self.assertEqual(json.loads((self.work / schema).read_text()), {"type": "object"})
+        with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            self.assertEqual(run_job(j), "done")
+        self.assertTrue(Path(popen.call_args.args[0][0]).is_absolute())
+        self.assertEqual(popen.call_args.kwargs["cwd"], str(self.work))
+        call = json.loads(self.fake_log.read_text())
+        self.assertEqual(call["cwd"], str(self.work))
+        self.assertEqual(call["env"]["TRIO_HOME"], str(self.home))
+        self.assertNotIn("--output-schema", call["argv"])
 
     def test_default_state_folder_is_in_the_tool_environment(self):
         with mock.patch.dict(os.environ), \
@@ -379,10 +383,10 @@ class RunJobTests(RunnerTestCase):
         self.assertEqual(job["usage"], Usage(14440, 0, 16))
         self.assertEqual(job["structured"], {"filename": "probe.txt"})
         self.assertEqual(job["session_total"], Usage(16602, 24576, 83))
-        self.assertEqual(json.loads(paths.schema_path(child).read_text()), schema)
+        self.assertFalse(list((self.home / "logs").glob("*.schema.json")))
         [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
         self.assertEqual(call["argv"][:3], ["exec", "resume", CODEX_SESSION])
-        self.assertIn(str(paths.schema_path(child)), call["argv"])
+        self.assertTrue(call["argv"][-1].endswith(json.dumps(schema, separators=(",", ":"))))
 
     def test_codex_turn_without_usage_carries_the_session_total_forward(self):
         before = Usage(2162, 24576, 67)
@@ -789,6 +793,115 @@ ASK_AGAIN = ("Your last tool call was refused (command): a headless job cannot b
 REFUSED = ("antigravity was refused permission for command and gave no answer "
            "(a headless job cannot approve it)")
 VERDICT = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+
+
+class PromptFormatTests(RunnerTestCase):
+    schema = {"required": ["ok"]}
+    retry = "Your last message was not the JSON object asked for"
+    log = "trio: the answer was not the JSON object asked for"
+
+    def calls(self):
+        return [json.loads(x)["argv"] for x in self.fake_log.read_text().splitlines()]
+
+    def messages(self, j):
+        return [x for x in paths.log_path(j).read_text().splitlines() if x.startswith("trio:")]
+
+    def test_good_and_fenced(self):
+        for count, text in enumerate(['{"ok":true}', '```json\n{"ok":true}\n```'], 1):
+            self.replies({"text": text})
+            j = self.job("codex", schema=self.schema)
+            self.assertEqual(run_job(j), "done")
+            self.assertEqual(self.get(j)["structured"], {"ok": True})
+            self.assertEqual(len(self.calls()), count)
+
+    def test_junk_then_good_on_existing_session(self):
+        parent = self.job("codex")
+        self.assertEqual(run_job(parent), "done")
+        sid = self.get(parent)["session_id"]
+        self.replies({"match": self.retry, "text": '{"ok":true}', "fresh": 30, "output": 3},
+                     {"text": "junk"})
+        j = self.job("codex", schema=self.schema, parent=parent, session_id=sid)
+        self.assertEqual(run_job(j), "done")
+        _, first, second = self.calls()
+        self.assertEqual(second[:3], ["exec", "resume", sid])
+        note = first[-1].split("\n\n", 1)[1]
+        self.assertEqual(second[-1], self.retry + " (no JSON object found). Reply again with "
+                         "only the JSON object: no code fence and no other text.\n\n" + note)
+        self.assertEqual(self.messages(j), [self.log + " (no JSON object found); asking once more"])
+        job = self.get(j)
+        self.assertEqual(job["structured"], {"ok": True})
+        self.assertEqual(job["session_total"], Usage(230, 0, 23))
+        self.assertEqual(job["usage"], Usage(130, 0, 13))
+
+    def test_junk_twice(self):
+        self.replies({"match": self.retry, "text": "still junk"}, {"text": "junk"})
+        j = self.job("codex", schema=self.schema)
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.get(j)["result"], "still junk")
+        self.assertIsNone(self.get(j)["structured"])
+        line = self.log + " (no JSON object found)"
+        self.assertEqual(self.messages(j), [line + "; asking once more", line])
+
+    def test_missing_key_clears_structured(self):
+        self.replies({"text": "{}"})
+        j = self.job("codex", schema=self.schema)
+        self.assertEqual(run_job(j), "done")
+        self.assertIsNone(self.get(j)["structured"])
+        first, second = self.calls()
+        self.assertIn('(missing "ok")', second[-1])
+
+    def test_no_session_cannot_retry(self):
+        fixture = self.tmp / "no-session.jsonl"
+        fixture.write_text('{"type":"item.completed","item":{"type":"agent_message","text":"{}"}}\n'
+                           '{"type":"turn.completed"}\n')
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        j = self.job("codex", schema=self.schema)
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIsNone(self.get(j)["structured"])
+
+    def test_no_schema_leaves_fenced_text_alone(self):
+        self.replies({"text": '```json\n{"ok":true}\n```'})
+        j = self.job("codex")
+        self.assertEqual(run_job(j), "done")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIsNone(self.get(j)["structured"])
+
+    def test_stop_before_retry(self):
+        turn = runner._Job.turn
+        for count, reason in enumerate(("cancelled", "timed_out", "stopped_over_cap"), 1):
+            def stop(job, spec, mode):
+                result = turn(job, spec, mode)
+                if reason == "cancelled":
+                    job.cancel.set()
+                elif reason == "timed_out":
+                    job.deadline = 0
+                return result
+
+            with self.subTest(reason=reason), mock.patch.object(runner._Job, "turn", stop):
+                cap = 1 if reason == "stopped_over_cap" else 0
+                j = self.job("codex", schema=self.schema, cap=cap)
+                self.assertEqual(run_job(j), reason)
+                self.assertEqual(len(self.calls()), count)
+
+    def test_refusal_uses_only_retry(self):
+        # Codex has no native refusal event. Simulate one on the first turn.
+        self.replies({"match": "was refused", "text": "{}"}, {"text": ""})
+        j = self.job("codex", schema=self.schema)
+        with mock.patch.object(runner._Job, "refused", return_value=True):
+            self.assertEqual(run_job(j), "done")
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIsNone(self.get(j)["structured"])
+        self.assertEqual(self.messages(j)[-1], self.log + ' (missing "ok")')
+
+    def test_claude_uses_native_schema_without_extraction(self):
+        self.replies({"text": '{"ok":true}'})
+        j = self.job("claude", schema=self.schema)
+        self.assertEqual(run_job(j), "done")
+        [args] = self.calls()
+        self.assertIn("--json-schema", args)
+        self.assertIsNone(self.get(j)["structured"])
 
 
 class RefusalTests(RunnerTestCase):
@@ -1367,6 +1480,13 @@ class ProcessTests(RunnerTestCase):
                 self.assertNotIn("TRIO_PROGRAM", call["env"])
                 self.assertNotIn("TRIO_OWN_PYTHONPATH", call["env"])
                 self.assertEqual(call["pythonpath"], expected)
+
+    def test_spawn_runner_ignores_legacy_override(self):
+        j = self.job()
+        with mock.patch.dict(os.environ, PYTHONPATH=str(self.work), TRIO_OWN_PYTHONPATH="old"):
+            self.start_runner(j)
+        self.assertTrue(wait_for(lambda: self.get(j)["status"] == "done", 5))
+        self.assertEqual(json.loads(self.fake_log.read_text())["pythonpath"], str(self.work))
 
     def test_spawn_runner(self):
         j = self.job()

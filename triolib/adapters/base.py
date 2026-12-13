@@ -15,7 +15,6 @@ class JobSpec:
     read_only: bool
     session_id: "str | None" = None
     schema: "dict | None" = None
-    schema_file: "str | None" = None
     model: "str | None" = None
     skills: bool = True   # False: start without the tool's skills and slash commands
 
@@ -38,6 +37,7 @@ class Adapter:
     name: str
     top_tier: str
     env = MappingProxyType({})
+    prompt_format: bool = False
     cumulative: bool = False
     reports_at_end: bool = False   # usage only in the last event: none while it works
     read_only_commands: bool = False   # read-only mode can still run shell commands

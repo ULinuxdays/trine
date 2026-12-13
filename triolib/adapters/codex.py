@@ -1,5 +1,6 @@
 import json
 
+from triolib.answer_format import format_note
 from triolib.usage import Usage
 from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_session_id,
                    without_lone_surrogates)
@@ -8,6 +9,7 @@ from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_sess
 class CodexAdapter(Adapter):
     name = "codex"
     top_tier = "max"
+    prompt_format = True
     cumulative = True
     reports_at_end = True
     read_only_commands = True
@@ -22,9 +24,10 @@ class CodexAdapter(Adapter):
             cmd = [bin, "exec", "--json", "--skip-git-repo-check", "-s", mode] + tail
         if spec.model:
             cmd += ["-m", spec.model]
-        if spec.schema_file:
-            cmd += ["--output-schema", spec.schema_file]
-        return cmd + [dash_safe(spec.prompt)]
+        prompt = spec.prompt
+        if spec.schema is not None:
+            prompt += "\n\n" + format_note(spec.schema)
+        return cmd + [dash_safe(prompt)]
 
     def handle(self, state: ParseState, event: dict) -> None:
         kind = event.get("type")

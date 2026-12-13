@@ -26,6 +26,8 @@ except ImportError:   # a Python built without it: the job runs without the pare
 
 from . import paths
 from .adapters import JobSpec, ParseState, get_adapter
+from .adapters.base import without_lone_surrogates
+from .answer_format import extract_object, format_problem
 from .config import load_config, skills_for
 from .leftovers import kill_leftovers
 from .store import Store
@@ -42,6 +44,9 @@ SETTLED_CHECK_SECONDS = 1.0   # how often the runner re-reads its own row while 
 ASK_AGAIN = ("Your last tool call was refused ({actions}): a headless job cannot be asked to "
              "approve it. Do not try it again. Give your final answer now from what you have "
              "already done and read, and say plainly what you could not do.")
+FORMAT_RETRY = ("Your last message was not the JSON object asked for ({problem}). "
+                "Reply again with only the JSON object: no code fence and no other text.")
+FORMAT_LOG = "trio: the answer was not the JSON object asked for ({problem})"
 
 
 PR_SET_PDEATHSIG = 1
@@ -177,6 +182,7 @@ def resolve_program(program: str) -> "str | None":
 def spawn_runner(job_id: str, program: str = "") -> int:
     command = runner_command(str(job_id), Path(__file__).resolve().parent.parent)
     env = dict(os.environ, TRIO_PROGRAM=program)
+    env.pop("TRIO_OWN_PYTHONPATH", None)
     if "TRIO_HOME" in env:
         env["TRIO_HOME"] = str(paths.state_home())
     proc = subprocess.Popen(command, env=env,
@@ -267,10 +273,6 @@ class _Job:
                        schema=self.job["schema"],
                        skills=skills_for(cfg, run["spend"]),
                        model=tool_cfg.get("models", {}).get(self.job["tier"]))
-        if spec.schema is not None:
-            schema_file = paths.schema_path(self.id)
-            schema_file.write_text(json.dumps(spec.schema))
-            spec.schema_file = str(schema_file)
 
         self.env = dict({**os.environ, **self.adapter.env},
                         TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
@@ -295,16 +297,20 @@ class _Job:
             stopped = self.turn(spec, "wb")
         except _NotStarted as e:
             return self.finish("failed", str(e), ran=False)
-        if not stopped and self.refused():
-            # A refused call ended the turn with no answer: ask once more on the same session,
-            # unless the job has already been cancelled or run out of time or budget.
+        problem = None if stopped else self.check_answer(spec)
+        if not stopped and (self.refused() or (problem and self.state.session_id)):
+            # A refusal and a bad answer share the job's one extra turn.
             self.next_check = 0.0   # check for settlement immediately before retrying
             stopped = self.stop_reason() or ("stopped_over_cap" if self.over_cap() else None)
             if not stopped:
                 try:
-                    stopped = self.ask_again(spec)
+                    stopped = self.ask_again(spec, problem)
                 except _NotStarted as e:
                     return self.finish("failed", str(e))
+                problem = None if stopped else self.check_answer(spec)
+        if problem and not stopped:
+            with open(paths.log_path(self.id), "a") as log:
+                log.write(FORMAT_LOG.format(problem=problem) + "\n")
         if stopped:
             return self.finish(stopped, self.stop_text(stopped, cfg["job_timeout_minutes"]),
                                stopped=True)
@@ -347,17 +353,38 @@ class _Job:
         s = self.state
         return bool(s.denied and not s.text.strip() and s.session_id)
 
-    def ask_again(self, spec: JobSpec) -> "str | None":
-        """The job's one extra turn: ask the same session for an answer without the refused call."""
-        actions = ", ".join(self.state.denied).replace("\x00", "")   # it goes on a command line
+    def check_answer(self, spec: JobSpec) -> "str | None":
+        if not self.adapter.prompt_format or spec.schema is None:
+            return None
+        state = self.state
+        state.structured = None
+        if self.returncode or state.error or not state.text.strip():
+            return None
+        obj = extract_object(state.text)
+        if obj is None:
+            return "no JSON object found"
+        obj = without_lone_surrogates(obj)
+        problem = format_problem(obj, spec.schema)
+        if not problem:
+            state.structured = obj
+        return problem
+
+    def ask_again(self, spec: JobSpec, problem: "str | None") -> "str | None":
+        """Resume once, keeping the job's schema, deadline and usage accounting."""
+        if problem:
+            prompt = FORMAT_RETRY.format(problem=problem)
+            message = FORMAT_LOG.format(problem=problem) + "; asking once more"
+        else:
+            actions = ", ".join(self.state.denied).replace("\x00", "")
+            self.refusal = actions
+            prompt = ASK_AGAIN.format(actions=actions)
+            message = f"trio: tool call refused ({actions}); asking once more for an answer"
         with open(paths.log_path(self.id), "a") as log:
-            log.write(f"trio: tool call refused ({actions}); asking once more for an answer\n")
+            log.write(message + "\n")
         session_id = self.state.session_id
-        self.refusal = actions
         self.before = self.total()
         self.state = ParseState(session_id=session_id)
-        return self.turn(replace(spec, session_id=session_id,
-                                 prompt=ASK_AGAIN.format(actions=actions)), "ab")
+        return self.turn(replace(spec, session_id=session_id, prompt=prompt), "ab")
 
     def pump(self, proc) -> "str | None":
         """Feed output until the tool exits; a stop status if a limit or cancel ended it.

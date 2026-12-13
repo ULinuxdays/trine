@@ -67,13 +67,13 @@ class ClaudeAdapter(Adapter):
             text = event.get("result")
             if not isinstance(text, str) or not text.strip():
                 text = ""
-            state.scratch["result_has_text"] = bool(text)
             subtype = event.get("subtype")
             if event.get("is_error") or (isinstance(subtype, str) and subtype.startswith("error")):
                 state.error = text or str(subtype or "claude reported an error")
                 text = ""
             elif text:
                 state.error = None
+            state.scratch["result_has_text"] = bool(text)
             if not text and "answer" in state.scratch:
                 state.text = state.scratch["answer"]
                 return   # keep the last answer and its session and structured output

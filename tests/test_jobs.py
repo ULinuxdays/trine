@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import time
+import unittest
 from unittest import mock
 
 from helpers import FAKES, TrioTestCase
@@ -588,12 +589,36 @@ class WaitTests(JobsTestCase):
                     self.jobs.status("r1")
                 kill.assert_called_once()
 
-    def test_fresh_heartbeat_expires_after_timeout_and_both_graces(self):
+    def test_heartbeat_uses_larger_timeout_and_falls_back_on_bad_config(self):
+        self.jobs.start("r1", "codex", "a")
+        self.store.update_job("j1", pid=999999999, status="running", started=time.time() - 600)
+        paths.alive_path("j1").touch()
+        for loaded, current in [(2, 15), (15, 2), (15, 0), (2, 0)]:
+            with self.subTest(loaded=loaded, current=current):
+                self.jobs.config["job_timeout_minutes"] = loaded
+                self.write_config(top_toml=f"job_timeout_minutes = {current}")
+                expected = "running" if max(loaded, current) >= 15 else "failed"
+                self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], expected)
+
+    def test_bad_start_falls_back_to_creation_or_expires(self):
+        for job_id in ("j1", "j2"):
+            self.jobs.start("r1", "codex", "a")
+            self.store.update_job(job_id, pid=999999999, status="running", started="bad")
+        self.jobs.status("r1")
+        self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "running")
+        self.assertEqual(self.jobs.cancel("j2")["status"], "running")
+        self.store.conn.execute("UPDATE jobs SET created = 'bad'")
+        paths.alive_path("j1").touch()
+        self.assertEqual(self.jobs.wait(["j1"], timeout=0)[0]["status"], "failed")
+        self.assertEqual(self.jobs.cancel("j2")["status"], "cancelled")
+
+    def test_fresh_heartbeat_expires_after_graces_and_extra_minute(self):
+        self.write_config(top_toml="job_timeout_minutes = 2")
         self.jobs.config["job_timeout_minutes"] = 2
         self.jobs.start("r1", "codex", "a")
         self.jobs.start("r1", "codex", "b")
         now = time.time()
-        limit = 120 + runner.GRACE_SECONDS + runner.EXIT_GRACE_SECONDS
+        limit = 120 + runner.GRACE_SECONDS + runner.EXIT_GRACE_SECONDS + 60
         for job_id in ("j1", "j2"):
             self.store.update_job(job_id, pid=999999999, status="running", started=now - limit)
             paths.alive_path(job_id).touch()
@@ -604,9 +629,19 @@ class WaitTests(JobsTestCase):
             self.assertEqual(self.jobs.cancel("j2")["status"], "cancelled")
 
     def test_broken_logs_use_start_time_for_status_wait_and_cancel(self):
+        (self.home / "logs").touch()
+        self.check_start_grace()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read mode 000 folders")
+    def test_unreadable_logs_use_start_time_for_status_wait_and_cancel(self):
+        logs = self.home / "logs"
+        logs.mkdir(mode=0)
+        self.addCleanup(logs.chmod, 0o700)
+        self.check_start_grace()
+
+    def check_start_grace(self):
         self.jobs.start("r1", "codex", "a")
         self.jobs.start("r1", "codex", "b")
-        (self.home / "logs").touch()
         start = time.time()
         for job_id in ("j1", "j2"):
             self.store.update_job(job_id, pid=999999999, status="running", started=start)

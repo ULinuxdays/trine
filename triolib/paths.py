@@ -49,10 +49,6 @@ def err_path(job_id) -> Path:
     return _job_file(job_id, ".err")
 
 
-def schema_path(job_id) -> Path:
-    return _job_file(job_id, ".schema.json")
-
-
 def alive_path(job_id) -> Path:
     return _job_file(job_id, ".alive")
 
