@@ -27,6 +27,10 @@ def parse(tool, name, upto=None):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_default_environment_is_read_only(self):
+        with self.assertRaises(TypeError):
+            get_adapter("codex").env["TEST"] = "value"
+
     def test_claude_stream(self):
         s = parse("claude", "claude-stream")
         self.assertEqual(s.text, "ok")
@@ -34,6 +38,59 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(s.usage, Usage(17493, 11890, 113))
         self.assertTrue(s.finished)
         self.assertIsNone(s.error)
+
+    def test_fixtures_have_no_absolute_home_paths(self):
+        for path in FIXTURES.rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                self.assertFalse(b"/home/" in data or b"/Users/" in data, path.name)
+
+    def test_claude_notification_result_followed_by_init(self):
+        events = [json.loads(line) for line in lines("claude-j143")]
+        keys = json.loads(lines("claude-stream")[0]).keys()
+        for init in (events[2], events[4]):
+            self.assertEqual(init.keys(), keys)
+            self.assertEqual((init["cwd"], init["original_cwd"]), ("/work", "/work"))
+        early = parse("claude", "claude-j143", upto=4)
+        self.assertEqual((early.text, early.usage), ("", Usage()))
+        self.assertFalse(parse("claude", "claude-j143", upto=5).finished)
+        self.assertEqual(parse("claude", "claude-j143", upto=6).text, "partial")
+        final = parse("claude", "claude-j143")
+        self.assertTrue(final.finished)
+        self.assertEqual((final.text, final.usage), ("done", Usage(20, 0, 8)))
+
+    def test_claude_assistant_reopens_turn_and_keeps_meter(self):
+        first = {"type": "result", "result": "progress", "structured_output": {"old": True},
+                 "session_id": "a", "usage": {"input_tokens": 50}, "is_error": True}
+        message = {"type": "assistant", "message": {"id": "m", "usage": {"input_tokens": 5},
+                   "content": [{"type": "text", "text": "still working"}]}}
+        state = feed("claude", first, message)
+        self.assertFalse(state.finished)
+        self.assertEqual(state.usage, Usage(55))
+        self.assertEqual(state.text, "progress")
+        last = {"type": "result", "session_id": "b", "result": "done",
+                "usage": {"input_tokens": 20, "output_tokens": 10}}
+        state = feed("claude", first, message, last, {"type": "result", "result": "",
+                                                     "num_turns": 0, "session_id": "c"})
+        self.assertEqual((state.text, state.session_id, state.structured), ("done", "b", None))
+        self.assertEqual(state.usage, Usage(70, 0, 10))
+        self.assertIsNone(state.error)
+
+    def test_claude_banks_each_turn(self):
+        first = {"type": "result", "result": "progress", "usage": {"output_tokens": 100}}
+        last = {"type": "result", "result": "done", "usage": {"output_tokens": 80}}
+        self.assertEqual(feed("claude", first, last).usage, Usage(output=180))
+
+        live = {"type": "assistant", "message": {"id": "m", "usage": {
+            "input_tokens": 15, "output_tokens": 10}}}
+        empty = {"type": "result", "num_turns": 0, "result": "", "usage": {}}
+        self.assertEqual(feed("claude", empty, live, last).usage, Usage(15, 0, 80))
+        self.assertEqual(feed("claude", live, first, live, last).usage, Usage(30, 0, 180))
+
+    def test_claude_denial_does_not_request_retry(self):
+        refused = {"type": "result", "result": "", "permission_denials": [{"tool_name": "Bash"}]}
+        self.assertEqual(feed("claude", refused).denied, [])
+        self.assertEqual(feed("claude", refused, {"type": "result", "result": "ok"}).denied, [])
 
     def test_claude_write_and_live_usage(self):
         s = parse("claude", "claude-write")

@@ -2,6 +2,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from triolib.config import MAX_TOKENS
 from triolib.usage import Usage
@@ -27,6 +28,7 @@ class ParseState:
     usage: Usage = Usage()
     usage_reported: bool = False   # a usage event arrived, even one of all zeros
     finished: bool = False
+    result_count: int = 0   # for tools that can finish more than once per process
     error: "str | None" = None
     denied: list = field(default_factory=list)   # refused actions, when they cost the answer
     scratch: dict = field(default_factory=dict, repr=False)  # adapter-private
@@ -34,6 +36,8 @@ class ParseState:
 
 class Adapter:
     name: str
+    top_tier: str
+    env = MappingProxyType({})
     cumulative: bool = False
     reports_at_end: bool = False   # usage only in the last event: none while it works
     read_only_commands: bool = False   # read-only mode can still run shell commands

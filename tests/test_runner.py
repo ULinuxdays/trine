@@ -20,6 +20,7 @@ from triolib.runner import answer_without_notes, notes_from, pid_alive, run_job,
 from triolib.store import Store
 from triolib.usage import Usage
 
+PR_SET_CHILD_SUBREAPER = 36
 REPO = Path(__file__).resolve().parent.parent
 CODEX_SESSION = "01a265b3-7bf7-7f21-9393-29023ebe3359"   # the session in codex-resume-schema.jsonl
 
@@ -125,10 +126,11 @@ class RunnerTestCase(TrioTestCase):
         """For this test the test process is a child subreaper: what a tool leaves behind
         becomes its child when the tool ends, so the test can reap it rather than leave it to
         init. Cleanups added after this run before it is undone. False without prctl."""
-        prctl = runner._load_prctl()   # Linux prctl option 36, for test cleanup only
-        if prctl is None or prctl(36, 1, 0, 0, 0) != 0:
+        # Only tests adopt orphans so we can see and reap zombies after the runner exits.
+        prctl = runner._load_prctl()
+        if prctl is None or prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
             return False
-        self.addCleanup(prctl, 36, 0, 0, 0, 0)
+        self.addCleanup(prctl, PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
         return True
 
     def collect_fake_children(self):
@@ -182,10 +184,21 @@ class RunJobTests(RunnerTestCase):
         self.assertGreaterEqual(job["finished"], job["started"])
         self.assertIsNone(job["session_total"])
 
+    def test_background_tasks_disabled_only_for_claude(self):
+        key = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
+        with mock.patch.dict(os.environ, {key: "0"}):
+            for tool in ("claude", "codex", "antigravity"):
+                self.assertEqual(run_job(self.job(tool)), "done")
+            self.assertEqual(os.environ[key], "0")
+        values = [json.loads(line)["env"][key] for line in self.fake_log.read_text().splitlines()]
+        self.assertEqual(values, ["1", "0", "0"])
+
     def test_tool_environment_and_cwd(self):
         j = self.job()
         self.assertEqual(j, "j1")
-        run_job(j)
+        markers = dict.fromkeys(("TRIO_RUN", "TRIO_JOB", "TRIO_DEPTH", "TRIO_HOME"), "wrong")
+        with mock.patch.object(type(runner.get_adapter("claude")), "env", markers):
+            run_job(j)
         [call] = [json.loads(x) for x in self.fake_log.read_text().splitlines()]
         self.assertEqual(call["cwd"], str(self.work))
         self.assertEqual(call["env"]["TRIO_RUN"], "r1")
@@ -617,6 +630,34 @@ class RunJobTests(RunnerTestCase):
         self.assertTrue(error.startswith("bad news "))
         self.assertIn("truncated", error)
 
+    def test_claude_last_error_keeps_partial_answer(self):
+        fixture = self.tmp / "failed.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        for fields, expected in (({"is_error": True}, "claude reported an error"),
+                                 ({"subtype": "error_during_execution"}, "error_during_execution")):
+            with self.subTest(fields=fields):
+                events = [{"type": "result", "result": "progress"},
+                          {"type": "system", "subtype": "init"},
+                          {"type": "result", "result": "", **fields}]
+                fixture.write_text("".join(json.dumps(e) + "\n" for e in events))
+                j = self.job()
+                self.assertEqual(run_job(j), "failed")
+                job = self.get(j)
+                self.assertEqual((job["error"], job["result"]), (expected, "progress"))
+
+    def test_antigravity_error_detail(self):
+        path = self.tmp / "error.jsonl"
+        os.environ["FAKE_FIXTURE"] = str(path)
+        for detail, expected in (
+            ("bad\x00 effort\x1b\n" + "x" * 400, "antigravity: " + ("bad effort" + "x" * 400)[:300]),
+            (None, "antigravity ended with status ERROR"),
+        ):
+            result = {"status": "ERROR", "error": detail}
+            path.write_text(json.dumps({"event": "result", "result": result}) + "\n")
+            j = self.job(tool="antigravity")
+            self.assertEqual(run_job(j), "failed")
+            self.assertEqual(self.get(j)["error"], expected)
+
     def test_failed_with_stderr(self):
         os.environ.update(FAKE_EXIT="3", FAKE_STDERR="not signed in",
                           FAKE_FIXTURE=str(self.tmp / "empty"))
@@ -711,6 +752,16 @@ class RefusalTests(RunnerTestCase):
         self.assertEqual(run_job(j), "done", self.get(j)["error"])
         self.assertEqual(self.flag(self.calls()[1], "-p"), ASK_AGAIN)
 
+    def test_claude_denial_does_not_retry(self):
+        fixture = self.tmp / "denied.jsonl"
+        fixture.write_text(json.dumps({"type": "result", "session_id": "session", "result": "",
+                                       "permission_denials": [{"tool_name": "Bash"}]}) + "\n")
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        j = self.job(tool="claude", read_only=True)
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.get(j)["error"], "no answer in output")
+
     def test_refused_once_asks_again(self):
         self.deny("command")
         self.replies({"match": "was refused", "text": '{"ok": true}', "structured": {"ok": True},
@@ -732,6 +783,19 @@ class RefusalTests(RunnerTestCase):
         self.assertEqual(len(log), 8)   # 3 events, the line, then 4 events
         self.assertEqual(log[3], "trio: tool call refused (command); asking once more for an answer")
         self.assertEqual(paths.err_path(j).read_text().count("jetski"), 1)
+
+    def test_settled_before_retry(self):
+        j = self.job(tool="antigravity")
+
+        def refused(job):
+            job.next_check = float("inf")
+            self.settle(j)
+            return True
+
+        with mock.patch.object(runner._Job, "refused", refused), \
+                mock.patch.object(runner._Job, "ask_again", return_value=None) as retry:
+            self.assertEqual(run_job(j), "failed")
+            retry.assert_not_called()
 
     def test_skills_off_applies_to_the_ask_again_turn(self):
         self.deny("command")
@@ -1002,6 +1066,48 @@ class ExitGraceTests(RunnerTestCase):
     def setUp(self):
         super().setUp()
         os.environ["FAKE_LINGER"] = "30"
+
+    def test_zero_turn_result_alone_is_no_answer(self):
+        fixture = self.tmp / "empty.jsonl"
+        fixture.write_text("\n".join((FIXTURES / "claude-j143.jsonl").read_text().splitlines()[:4]))
+        os.environ.update(FAKE_FIXTURE=str(fixture), FAKE_LINGER="0")
+        j = self.job()
+        self.assertEqual(run_job(j), "failed")
+        self.assertEqual(self.get(j)["error"], "no answer in output")
+
+    def test_claude_partial_text_after_empty_result(self):
+        events = [{"type": "result", "num_turns": 0, "result": ""},
+                  {"type": "assistant", "message": {"usage": {"input_tokens": 100},
+                   "content": [{"type": "text", "text": "partial"}]}}]
+        fixture = self.tmp / "partial.jsonl"
+        fixture.write_text("".join(json.dumps(e) + "\n" for e in events))
+        os.environ["FAKE_FIXTURE"] = str(fixture)
+        j = self.job(cap=50)
+        self.assertEqual(run_job(j), "stopped_over_cap")
+        self.assertEqual(self.get(j)["result"], "partial")
+
+    def test_second_turn_outlasts_first_grace(self):
+        events = [
+            {"type": "result", "result": "progress", "usage": {"input_tokens": 100}},
+            {"type": "system", "subtype": "init", "session_id": "second"},
+            {"type": "assistant", "message": {"id": "m", "usage": {"input_tokens": 120}}},
+            {"type": "system", "subtype": "thinking_tokens"},
+            {"type": "result", "result": "done", "usage": {"input_tokens": 120},
+             "structured_output": {"ok": True}},
+        ]
+        fixture = self.tmp / "two.jsonl"
+        fixture.write_text("".join(json.dumps(e) + "\n" for e in events))
+        os.environ.update(FAKE_FIXTURE=str(fixture), FAKE_DELAY="0.15")
+        with mock.patch.object(runner, "EXIT_GRACE_SECONDS", 0.35):
+            j = self.job()
+            start = time.monotonic()
+            self.assertEqual(run_job(j), "done")
+            job = self.get(j)
+            self.assertEqual((job["result"], job["session_id"], job["structured"]),
+                             ("done", "second", {"ok": True}))
+            self.assertGreaterEqual(time.monotonic() - start, 1.05)
+            self.assertEqual(job["usage"], Usage(220))
+            self.assertEqual(run_job(self.job(cap=200)), "stopped_over_cap")
 
     def test_default_grace(self):
         self.assertEqual(runner.EXIT_GRACE_SECONDS, 10.0)

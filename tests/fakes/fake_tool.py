@@ -35,7 +35,8 @@ def log_call(tool, args):
     if not path:
         return
     entry = {"tool": tool, "argv": args, "cwd": os.getcwd(),
-             "env": {k: v for k, v in os.environ.items() if k.startswith("TRIO_")},
+             "env": {k: v for k, v in os.environ.items() if k.startswith("TRIO_")
+                     or k == "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"},
              "pythonpath": os.environ.get("PYTHONPATH")}
     with open(path, "a") as f:
         f.write(json.dumps(entry) + "\n")

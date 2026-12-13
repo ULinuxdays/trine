@@ -136,10 +136,31 @@ ROLE_NOTE = ("A separate checker reviews your work when you finish, so do not ar
 
 
 class RolePromptTests(unittest.TestCase):
+    def test_checker_scope(self):
+        rule = ("Judge the work against the task as written. Report only defects: something "
+                "the task asks for that is missing or wrong, or a bug the work introduces. "
+                "Do not ask for more than the task asks, and do not report a limit the task "
+                "itself accepts. Set ok to true when no such defect is left.")
+        for flow, extra in (("pair", ""), ("relay", " and the plan")):
+            script = [job("built"), job("", structured=OK)]
+            if flow == "relay":
+                script.insert(0, job("plan"))
+            fake, _, _ = go(flow, script)
+            self.assertTrue(fake.calls[-1]["text"].startswith(
+                f"Check this work against the task{extra}. {rule}\n\nThe task:"), flow)
+
     def test_pair_doer(self):
         fake, _, _ = go("pair", [job("answer"), job("", structured=OK)])
         self.assertEqual(fake.calls[0]["text"],
                          f"Do this task. {ROLE_NOTE}\n\nThe task:\nthe task")
+
+    def test_relay_plan(self):
+        fake, _, _ = go("relay", [job("plan"), job("built"), job("", structured=OK)])
+        self.assertEqual(fake.calls[0]["text"],
+                         "Write a plan for this task. Do not edit any files. "
+                         "Keep it short: say what to change, in which files, and which tests "
+                         "will prove it. Do not write the code and do not explore more than "
+                         "the plan needs: the builder reads the code too.\n\nThe task:\nthe task")
 
     def test_relay_builder(self):
         fake, _, _ = go("relay", [job("THE PLAN"), job("built"), job("", structured=OK)])

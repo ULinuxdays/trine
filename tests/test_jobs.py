@@ -133,6 +133,25 @@ class StartTests(JobsTestCase):
         self.assertIn("trio run r1", job["prompt"])
         self.assertNotIn("note", job)
 
+    def test_tool_effort_limits(self):
+        for spend, role, tier in (("high", "checker", "xhigh"), ("max", "manager", "max")):
+            run = self.jobs.start_run("relay", spend=spend)
+            self.assertEqual(run["manager_tier"], tier)
+            for tool in ("antigravity", "claude", "codex"):
+                with self.subTest(tool=tool, spend=spend):
+                    chosen = "high" if tool == "antigravity" else tier
+                    job = self.jobs.start(run["id"], tool, "task", role=role)
+                    self.assertEqual(job["tier"], chosen)
+                    shown = self.jobs.status(run["id"])["runs"][0]["jobs"][-1]
+                    self.assertEqual(shown["tier"], chosen)
+                    self.finish(job["id"])
+
+    def test_tier_note_uses_tool_limit(self):
+        run = self.jobs.start_run("lead", spend="high")
+        job = self.jobs.start(run["id"], "agy", "plan", role="manager", tier="max")
+        self.assertEqual(job["tier"], "high")
+        self.assertTrue(job["note"].endswith("using high"), job["note"])
+
     def test_tier_lowered_with_note(self):
         self.jobs.start_run("lead")
         job = self.jobs.start("r1", "agy", "do x", tier="high")
@@ -544,6 +563,19 @@ class WaitTests(JobsTestCase):
     def setUp(self):
         super().setUp()
         self.jobs.start_run("lead")
+
+    def test_cleanup_after_commit(self):
+        for action in ("cancel", "sweep"):
+            self.jobs.start("r1", "codex", "a")
+            job_id = "j1" if action == "cancel" else "j2"
+            self.store.update_job(job_id, pid=999999999)
+            with self.subTest(action=action), mock.patch("triolib.jobs.kill_leftovers") as kill:
+                kill.side_effect = lambda *_: self.assertFalse(self.store.conn.in_transaction)
+                if action == "cancel":
+                    self.jobs.cancel(job_id)
+                else:
+                    self.jobs.status("r1")
+                kill.assert_called_once()
 
     def test_dead_runner_is_swept(self):
         self.jobs.start("r1", "codex", "a")

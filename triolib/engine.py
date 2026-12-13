@@ -6,6 +6,10 @@ from .runner import answer_without_notes, notes_from
 EMBED_BUDGET = 60000   # bytes of answers embedded in one prompt
 PIECE_LIMIT = 20000    # bytes for one embedded answer
 TASK_LIMIT = 30000     # bytes of task text
+CHECK_SCOPE = ("Judge the work against the task as written. Report only defects: something "
+               "the task asks for that is missing or wrong, or a bug the work introduces. "
+               "Do not ask for more than the task asks, and do not report a limit the task "
+               "itself accepts. Set ok to true when no such defect is left.")
 CHECKED = ("A separate checker reviews your work when you finish, so do not arrange the "
            "checking yourself. Say what you did and how to check it.")
 
@@ -149,19 +153,23 @@ class _Engine:
     def pair(self):
         m, w1 = self.run["manager"], self.run["workers"][0]
         doer = self.one(lambda: self.start(m, f"Do this task. {CHECKED}\n\nThe task:\n{self.task}"))
-        return self.review_loop(doer, w1, "Check this work against the task.\n\n"
+        return self.review_loop(doer, w1, f"Check this work against the task. {CHECK_SCOPE}\n\n"
                                 f"The task:\n{self.task}")
 
     def relay(self):
         m, w1, w2 = self.run["manager"], self.run["workers"][0], self.run["workers"][1]
         plan = self.one(lambda: self.start(
-            m, f"Write a plan for this task. Do not edit any files.\n\nThe task:\n{self.task}",
+            m, "Write a plan for this task. Do not edit any files. "
+               "Keep it short: say what to change, in which files, and which tests will prove it. "
+               "Do not write the code and do not explore more than the plan needs: "
+               f"the builder reads the code too.\n\nThe task:\n{self.task}",
             role="manager"))
         self.best = answer_without_notes(plan["result"] or "")
         builder = self.one(lambda: self.start(
             w1, f"Carry out this plan. {CHECKED}\n\n"
                 f"The task:\n{self.task}\n\nThe plan:\n{cut(plan['result'])}"))
-        return self.review_loop(builder, w2, "Check this work against the task and the plan.\n\n"
+        return self.review_loop(builder, w2, "Check this work against the task and the plan. "
+                                f"{CHECK_SCOPE}\n\n"
                                 f"The task:\n{self.task}\n\nThe plan:\n{cut(plan['result'], 2)}",
                                 pieces=2)
 

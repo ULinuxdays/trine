@@ -11,7 +11,8 @@ tools you put on a team, signed in.
 
 ```
 ./trio setup     # registers trio in each tool, installs the skill, links ~/.local/bin/trio
-trio doctor      # checks each tool (found, version, signed in, trio registered, skill installed) and the ~/.local/bin/trio link; exits non-zero on any problem
+trio doctor      # checks each tool (found, version, signed in, trio registered, skill installed)
+                 # and the ~/.local/bin/trio link; exits non-zero on any problem
 ```
 
 `setup` creates `~/.config/trio/config.toml` if missing and prints each change. Open sessions
@@ -32,12 +33,12 @@ trio usage             # tokens trio's jobs used per day, last 7 days (--days N)
 ```
 
 `trio run` exits 0 when done, 3 when done with review issues left unresolved, 1 when stopped or
-failed, 2 when trio refuses the command (bad usage, an unknown run or tool, a missing program),
-130 when interrupted. `--manager` and `--workers codex,agy` choose who plays what; `--cwd` sets
-the folder.
+failed, 2 when trio refuses the command (bad usage, an unknown run or tool, a missing program), 130
+when interrupted. `--manager` and `--workers codex,agy` set the roles; `--cwd` sets the folder.
 
 ## From inside Claude Code, Codex or Antigravity
 
+Say it in plain words, for example:
 > use trio, lead mode, low spend: add dark mode to the settings page
 
 The agent you are talking to becomes the manager. It starts a run, hands jobs to the
@@ -71,30 +72,29 @@ Add your own under `[modes.<name>]` in the config.
 | `high` | xhigh | medium | up to 4 | on | 3 | 3 | 3M |
 | `max` | max | high | any | on | 5 | 3 | none |
 
-The ceiling counts fresh input plus output tokens. Edit the levels in the config.
-With skills off, jobs on Claude and Antigravity start without your skills and slash
-commands, which about halves what a Claude job costs to start (roughly 14k to 7k tokens).
-Set `skills = true` under `[spend.<level>]` to give them back.
+Antigravity runs at `high` when a level asks for more. The ceiling counts fresh input plus output
+tokens. Edit the levels in the config. With skills off, jobs on Claude and Antigravity start
+without your skills and slash commands, which about halves what a Claude job costs to start
+(roughly 14k to 7k tokens). Set `skills = true` under `[spend.<level>]` to give them back.
 
-`day_ceiling` in the config sets a ceiling for all runs of a day together (0, the default, means none): once
-the day's total reaches it no run or job starts until midnight; jobs already running finish. Codex reports
-usage only at a job's end: one stopped earlier counts as its cap or, if larger, its prompt's estimate.
+`day_ceiling` in the config sets a ceiling for all runs of a day together (0, the
+default, means none): once the day's total reaches it no run or job starts until
+midnight; jobs already running finish. Codex reports usage only at a job's end:
+one stopped earlier counts as its cap or, if larger, its prompt's estimate.
 
 ## Known limits
 
 - Inside a tool, the manager's own tokens are not metered or controlled by trio: only the
   jobs it hands out are. Its effort level is whatever you set in that tool.
-- All workers share the working folder. trio asks the manager to give them separate
-  files, but does not enforce it.
+- Workers share a folder. trio asks the manager to split files among them but doesn't enforce it.
 - A job over its budget is stopped only as promptly as its tool reports usage.
 - A Claude job costs about 18k tokens more when no job like it ran in the last hour or so: Claude
   Code writes its prompt cache then, and trio counts cache writes. A job with another answer
   format pays it separately, so a `lead` manager uses one format for its plan and its reviews.
-- A read-only job (a checker, a council answer) can run commands only on Codex. Claude
-  refuses them and carries on; Antigravity refuses what nobody is there to approve. trio
-  tells the worker so, and if a call is refused anyway it asks once more for an answer. To
-  allow a command, add a rule to Antigravity's own settings, for example `command(pytest)`
-  under `permissions.allow`.
+- A read-only job (a checker, a council answer) can run commands only on Codex. Claude refuses them
+  and carries on; Antigravity refuses what nobody is there to approve. trio tells the worker so, and
+  if a call is refused anyway it asks once more for an answer. To allow a command, add a rule to
+  Antigravity's own settings, for example `command(pytest)` under `permissions.allow`.
 - A `trio run` that stops at its ceiling cannot be continued: start it again with a higher
   `--cap`. `trio cap` is for a run an agent inside a tool is still driving.
 - A run driven from inside a tool is never marked done: `trio status` shows it `idle` once
@@ -102,7 +102,7 @@ usage only at a job's end: one stopped earlier counts as its cap or, if larger, 
 - Workers are kept from starting teams by their environment and their place in the process
   tree; a worker that detaches itself from both is not caught.
 - When a job ends, trio also stops whatever the tool started that still carries the job's
-  marker in its environment, but it misses processes started with a cleaned environment.
+  marker in its environment. It misses processes started with a cleaned environment.
 
 ## Uninstall
 

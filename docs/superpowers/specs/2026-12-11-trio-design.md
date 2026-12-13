@@ -72,6 +72,8 @@ schema-shaped answer, and reported token usage.
 
 Consequences for the build:
 
+- Antigravity runs at `high` when a spend level asks for more.
+- Claude jobs set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` to keep commands in the foreground.
 - Stdin must be closed (`/dev/null`) for all three, or Claude and Codex wait on it.
 - Live cap enforcement is possible for Claude and Antigravity. Claude's usage
   is not fully live: most of its output tokens are only counted at the final

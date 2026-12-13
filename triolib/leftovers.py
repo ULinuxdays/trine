@@ -1,4 +1,9 @@
-"""Find processes still carrying a finished job's environment marker."""
+"""Find processes still carrying a finished job's environment marker.
+
+A /proc environment read can block past the deadline on the target's mmap lock.
+Deleting the state database can reuse a live job's id and marker in the same home.
+"""
+import errno
 import os
 import signal
 import time
@@ -36,14 +41,23 @@ def kill_leftovers(job_id, home, *, skip=(), deadline=5.0) -> int:
                 if not matches(path):
                     continue
                 # Pin the pid and verify again in case it was reused since the scan.
-                fd = os.pidfd_open(pid)
+                try:
+                    fd = os.pidfd_open(pid)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EPERM):
+                        continue
+                    fd = None
                 try:
                     if matches(path):
                         found = True
-                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        if fd is None:   # a small pid reuse window without pidfds
+                            os.kill(pid, signal.SIGKILL)
+                        else:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
                         signalled.add(pid)
                 finally:
-                    os.close(fd)
+                    if fd is not None:
+                        os.close(fd)
             except OSError:   # private, exited, or disappeared between operations
                 continue
         if not found:

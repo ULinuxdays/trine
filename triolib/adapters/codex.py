@@ -7,6 +7,7 @@ from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_sess
 
 class CodexAdapter(Adapter):
     name = "codex"
+    top_tier = "max"
     cumulative = True
     reports_at_end = True
     read_only_commands = True

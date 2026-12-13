@@ -187,7 +187,7 @@ class Jobs:
             limit = run["worker_tier"] if role == "worker" else run["manager_tier"]
             chosen = tier or limit
             if TIERS.index(chosen) > TIERS.index(limit):
-                note = f"tier {chosen} is above the {role} limit for run {run['id']}; using {limit}"
+                note = f"tier {chosen} is above the {role} limit for run {run['id']}"
                 chosen = limit
             ro = bool(read_only) if role == "worker" else True
             shown = self.store.messages(run["id"], limit=BOARD_LINES) if board else None
@@ -199,7 +199,7 @@ class Jobs:
 
         job = self._launch(run_id, task, fields)
         if note:
-            job["note"] = note
+            job["note"] = f"{note}; using {job['tier']}"
         return job
 
     def reply(self, job_id, message, schema=None) -> dict:
@@ -241,6 +241,8 @@ class Jobs:
                 check()
             run, cap = self._admit(run_id, text)
             built = fields(run, cap)
+            top = get_adapter(built["tool"]).top_tier
+            built["tier"] = min(built["tier"], top, key=TIERS.index)
             # A command-line argument cannot hold NUL: one in a task, an answer or a note
             # would make the job unstartable.
             built["prompt"] = built["prompt"].replace("\x00", "")
@@ -313,11 +315,13 @@ class Jobs:
             job = self.store.get_job(job_id)
             if job["status"] in TERMINAL:
                 return job
-            if job["status"] == "queued" or not is_runner(job["pid"], job_id):
+            cleanup = job["status"] == "queued" or not is_runner(job["pid"], job_id)
+            if cleanup:
                 # A queued job's runner sees the change and never claims it.
-                kill_leftovers(job_id, self.store.path.parent.resolve())
                 self.store.update_job(job_id, status="cancelled", finished=time.time())
-                return self.store.get_job(job_id)
+        if cleanup:
+            kill_leftovers(job_id, self.store.path.parent.resolve())
+            return self.store.get_job(job_id)
         try:
             os.kill(job["pid"], signal.SIGTERM)   # the runner marks the job cancelled
         except ProcessLookupError:   # it ended between the check and the signal
@@ -333,10 +337,11 @@ class Jobs:
                 continue
             with self.store.transaction():   # the runner may have finished meanwhile
                 fresh = self.store.get_job(job["id"])
-                if fresh["status"] in ACTIVE and fresh["pid"] == job["pid"]:
-                    kill_leftovers(job["id"], self.store.path.parent.resolve())
-                    self.store.update_job(job["id"], status="failed", finished=time.time(),
-                                          error="runner exited unexpectedly")
+                if fresh["status"] not in ACTIVE or fresh["pid"] != job["pid"]:
+                    continue
+                self.store.update_job(job["id"], status="failed", finished=time.time(),
+                                      error="runner exited unexpectedly")
+            kill_leftovers(job["id"], self.store.path.parent.resolve())
 
     # -- status
 

@@ -7,6 +7,7 @@ from .base import (Adapter, JobSpec, ParseState, as_int, dash_safe, checked_sess
 
 class AgyAdapter(Adapter):
     name = "antigravity"
+    top_tier = "high"
     cumulative = False
     read_only_note = ("This job cannot run shell commands or use tools that need approval: "
                       "one attempt ends the job with no answer. Read files instead, and say "
@@ -45,6 +46,11 @@ class AgyAdapter(Adapter):
                 state.structured = structured_answer(result["structured_output"])
             if result.get("status") != "SUCCESS":
                 state.error = f"antigravity ended with status {result.get('status')}"
+            detail = result.get("error")
+            if result.get("status") == "ERROR" and isinstance(detail, str):
+                clean = "".join(c for c in detail if c.isprintable()).strip()
+                if clean:
+                    state.error = "antigravity: " + clean[:300]
             response = result.get("response")
             answered = (isinstance(response, str) and response.strip()) \
                 or isinstance(result.get("structured_output"), dict)

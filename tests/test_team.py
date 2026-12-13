@@ -181,6 +181,12 @@ class BriefTests(TrioTestCase):
     BOARD = [{"sender": "codex:j1", "body": "used src/a.py"},
              {"sender": "user", "body": "keep it small"}]
 
+    def test_every_role_waits_for_commands(self):
+        for role in ("worker", "checker", "manager"):
+            text = brief(RUN, role, "task", 0, None, structured=role == "checker")
+            self.assertIn("Your turn is the whole job: wait for every command you start, "
+                          "and leave nothing running when you finish.", text.splitlines())
+
     def test_lines_in_order(self):
         text = brief(RUN, "worker", "Fix the bug\nin a.py", 102000, self.BOARD, read_only=True)
         parts = ["You are working as a worker on trio run r3, briefed by another AI agent.",

@@ -1,3 +1,4 @@
+import errno
 import os
 import signal
 import subprocess
@@ -37,6 +38,36 @@ class LeftoverTests(TrioTestCase):
                            side_effect=[PermissionError(), FileNotFoundError()]) as read:
             self.assertEqual(leftovers.kill_leftovers(self.job, self.home), 0)
             self.assertEqual(read.call_count, 2)
+
+    def test_pidfd_unavailable(self):
+        for code in (errno.ENOSYS, errno.EPERM, errno.EMFILE):
+            with self.subTest(code=code):
+                child = self.start()
+                with mock.patch.object(os, "pidfd_open", side_effect=OSError(code, "test")):
+                    count = leftovers.kill_leftovers(self.job, self.home)
+                if code == errno.EMFILE:
+                    self.assertEqual(count, 0)
+                    self.assertIsNone(child.poll())
+                else:
+                    self.assertEqual(count, 1)
+                    self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+
+    def test_marker_gone_on_second_read(self):
+        child = self.start()
+        env = b"\0".join(os.fsencode(f"{k}={v}") for k, v in self.marker.items())
+        for error in (None, PermissionError(errno.EPERM, "test")):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(os, "listdir", return_value=[str(child.pid)]),
+                mock.patch("pathlib.Path.read_bytes", side_effect=[env, b""]) as read,
+                mock.patch.object(os, "pidfd_open", wraps=os.pidfd_open, side_effect=error),
+                mock.patch.object(os, "kill") as kill,
+                mock.patch.object(signal, "pidfd_send_signal") as send,
+            ):
+                self.assertEqual(leftovers.kill_leftovers(self.job, self.home), 0)
+                self.assertEqual(read.call_count, 2)
+                kill.assert_not_called()
+                send.assert_not_called()
 
     def test_proc_unavailable(self):
         with mock.patch.object(os, "listdir", side_effect=PermissionError()):

@@ -249,7 +249,8 @@ class _Job:
             schema_file.write_text(json.dumps(spec.schema))
             spec.schema_file = str(schema_file)
 
-        self.env = tool_environment(os.environ, TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
+        self.env = tool_environment({**os.environ, **self.adapter.env},
+                                    TRIO_RUN=self.job["run_id"], TRIO_JOB=self.id,
                                     TRIO_HOME=str(self.store.path.parent.resolve()),
                                     TRIO_DEPTH=str(claimed_depth(os.environ) + 1))
         self.err_file = paths.err_path(self.id)
@@ -262,6 +263,7 @@ class _Job:
         if not stopped and self.refused():
             # A refused call ended the turn with no answer: ask once more on the same session,
             # unless the job has already been cancelled or run out of time or budget.
+            self.next_check = 0.0   # check for settlement immediately before retrying
             stopped = self.stop_reason() or ("stopped_over_cap" if self.over_cap() else None)
             if not stopped:
                 try:
@@ -360,7 +362,10 @@ class _Job:
                     continue
                 *lines, pending = (pending + chunk).split(b"\n")
                 for line in lines:
+                    previous = self.state.result_count
                     self.take(line, log)
+                    if not self.state.finished or self.state.result_count != previous:
+                        answered = None
             if pending:
                 self.take(pending, log)
         return None

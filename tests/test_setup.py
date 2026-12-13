@@ -807,6 +807,15 @@ class ReadmeTests(SetupTestCase):
                      "trio status", "trio log", "trio stop", "trio cap"):
             self.assertIn(word, text)
 
+    def test_readme_wrapping_and_leftovers(self):
+        text = (REPO / "README.md").read_text()
+        for line in text.splitlines():
+            if not line.startswith("|"):
+                self.assertLessEqual(len(line), 100, line)
+        self.assertIn("When a job ends, trio also stops whatever the tool started that still "
+                      "carries the job's marker in its environment. It misses processes started "
+                      "with a cleaned environment.", " ".join(text.split()))
+
     def test_readme_names_the_antigravity_limit(self):
         text = (REPO / "README.md").read_text()
         limits = " ".join(text.split("## Known limits")[1].split("##")[0].split())

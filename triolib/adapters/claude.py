@@ -14,6 +14,8 @@ def _usage(u: dict) -> Usage:
 
 class ClaudeAdapter(Adapter):
     name = "claude"
+    top_tier = "max"
+    env = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
     cumulative = False
 
     def command(self, bin: str, spec: JobSpec) -> "list[str]":
@@ -32,29 +34,51 @@ class ClaudeAdapter(Adapter):
 
     def handle(self, state: ParseState, event: dict) -> None:
         kind = event.get("type")
-        if isinstance(event.get("session_id"), str) and kind in ("system", "result"):
-            state.session_id = checked_session_id(event["session_id"])
+        if kind == "assistant" or (kind == "system" and event.get("subtype") == "init"):
+            state.finished = False
+        if kind == "system" and isinstance(event.get("session_id"), str):
+            state.scratch["session"] = checked_session_id(event["session_id"])
+            if not state.result_count:
+                state.session_id = state.scratch["session"]
         if kind == "assistant":
             message = event.get("message")
             if not isinstance(message, dict):
                 return
-            content = message.get("content")
-            for block in content if isinstance(content, list) else ():
-                if isinstance(block, dict) and block.get("type") == "text" \
-                        and isinstance(block.get("text"), str):
-                    state.text = block["text"]
+            if not state.scratch.get("result_has_text"):
+                content = message.get("content")
+                for block in content if isinstance(content, list) else ():
+                    if isinstance(block, dict) and block.get("type") == "text" \
+                            and isinstance(block.get("text"), str):
+                        state.text = block["text"]
             if isinstance(message.get("usage"), dict):
                 seen = state.scratch.setdefault("messages", {})
-                seen[str(message.get("id"))] = _usage(message["usage"])
-                state.usage = sum(seen.values(), Usage())
+                key = str(message.get("id"))
+                seen[key] = _usage(message["usage"]).at_least(seen.get(key, Usage()))
+                state.usage = state.scratch.get("banked", Usage()) + sum(seen.values(), Usage())
         elif kind == "result":
             state.finished = True
-            if isinstance(event.get("usage"), dict):
-                # never below what was metered live: an empty or partial usage is no reason
-                state.usage = state.usage.at_least(_usage(event["usage"]))
-            if isinstance(event.get("result"), str):
-                state.text = event["result"]
-            if isinstance(event.get("structured_output"), dict):
-                state.structured = structured_answer(event["structured_output"])
-            if event.get("is_error"):
-                state.error = state.text or str(event.get("subtype") or "claude reported an error")
+            state.result_count += 1
+            # Each result covers only the messages since the previous result.
+            live = sum(state.scratch.pop("messages", {}).values(), Usage())
+            reported = _usage(event["usage"]) if isinstance(event.get("usage"), dict) else Usage()
+            state.usage = state.scratch.get("banked", Usage()) + live.at_least(reported)
+            state.scratch["banked"] = state.usage
+            text = event.get("result")
+            if not isinstance(text, str) or not text.strip():
+                text = ""
+            state.scratch["result_has_text"] = bool(text)
+            subtype = event.get("subtype")
+            state.error = None
+            if event.get("is_error") or (isinstance(subtype, str) and subtype.startswith("error")):
+                state.error = text or str(subtype or "claude reported an error")
+            if not text and "answer" in state.scratch:
+                state.text = state.scratch["answer"]
+                return   # keep the last answer and its session and structured output
+            if text:
+                state.scratch["answer"] = text
+            state.text = text
+            if isinstance(event.get("session_id"), str):
+                state.scratch["session"] = checked_session_id(event["session_id"])
+            state.session_id = state.scratch.get("session", state.session_id)
+            answer = event.get("structured_output")
+            state.structured = structured_answer(answer) if isinstance(answer, dict) else None

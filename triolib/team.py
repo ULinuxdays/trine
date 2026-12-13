@@ -128,6 +128,8 @@ def brief(run: dict, role: str, task: str, cap: int, board: "list | None",
     budget = f"Budget: about {fmt_tokens(cap)} tokens for this job." if cap \
         else "Budget: no fixed limit."
     rules = [budget, _subagent_line(run["subagents"])]
+    rules.append("Your turn is the whole job: wait for every command you start, "
+                 "and leave nothing running when you finish.")
     if read_only:
         rules.append("This is a read-only job: do not change any files. "
                      "Give your answer in your final message.")
